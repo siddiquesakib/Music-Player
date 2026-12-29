@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test tests/queueUtils.test.mjs tests/playbackStateSync.test.mjs tests/playbackRecovery.test.mjs",
+    "test": "node --test tests/queueUtils.test.mjs tests/playbackStateSync.test.mjs tests/playbackRecovery.test.mjs tests/queuePersistence.test.mjs tests/queueStateMachine.test.mjs tests/listenerRegistry.test.mjs tests/lyricsUtils.test.mjs tests/playbackSession.test.mjs tests/playbackUiUtils.test.mjs tests/phase5UiContract.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
