@@ -23,7 +23,15 @@
       "Shell(grep -rn \"enum StreamError\" /home/ts/.cargo/registry/src/*/cpal-0.18.2/src | head; FILE=$(grep -rln \"enum StreamError\" /home/ts/.cargo/registry/src/*/cpal-0.18.2/src | head -1); echo \"$FILE\"; sed -n '1,120p' \"$FILE\"; sed -n '55,115p' /home/ts/.cargo/registry/src/*/cpal-0.18.2/src/timestamp.rs)",
       "Shell(grep -rn \"enum Limit\" /home/ts/.cargo/registry/src/*/symphonia-core-0.6.1/src | head; FILE=$(grep -rln \"enum Limit\" /home/ts/.cargo/registry/src/*/symphonia-core-0.6.1/src | head -1); echo $FILE; sed -n '1,90p' \"$FILE\"; grep -rn \"fn reset\" /home/ts/.cargo/registry/src/*/symphonia-core-0.6.1/src/codecs/audio.rs | head)",
       "Shell(cp src-tauri/src/audio/decoder.rs /tmp/decoder.rs.phase4.bak; python3 - <<'PY' from pathlib import Path p=Path('src-tauri/src/audio/decoder.rs') s=p.read_text() old=''' if target < self.stream_frame { let parts = open_reader(&self.path)?; self.format = parts.format; self.decoder = parts.decoder; self.track_id = parts.track_id; self.time_base = parts.time_base; self.stream_frame = 0; } ''' assert old in s p.write_text(s.replace(old,'')) PY cargo test audio::decoder::tests::flac_decodes_and_seeks_exactly -- --nocapture 2>&1 | tail -30)",
-      "Shell(cp:*)"
+      "Shell(cp:*)",
+      "Shell(for f in /usr/share/applications/*.desktop; do n=$(grep -m1 '^Name=' \"$f\" 2>/dev/null | cut -d= -f2-); e=$(grep -m1 '^Exec=' \"$f\" 2>/dev/null | cut -d= -f2-); case \"$n $e\" in *[Mm]usic*|*Spotify*|*Strawberry*|*Elisa*|*Rhythmbox*|*Amberol*|*Audacious*|*Clementine*|*Lollypop*|*Quod*|*DeaDBeeF*|*Tauon*|*Harmonoid*|*VLC*) echo \"$n :: $e :: $f\";; esac; done; echo ----; which strawberry spotify elisa rhythmbox amberol audacious clementine lollypop deadbeef quodlibet tauon harmonoid vlc 2>/dev/null; echo ----; ls ~/.config 2>/dev/null | grep -iE \"strawberry|spotify|elisa|rhythm|clementine|audacious|deadbeef|quod|lollypop|tauon\")",
+      "Shell(ls -la ~/.config/strawberry ~/.config/spotify 2>/dev/null; find ~/.config/strawberry ~/.config/spotify -maxdepth 2 -type f 2>/dev/null | head -50; ls -la ~/.local/share/strawberry ~/.local/share/spotify 2>/dev/null)",
+      "Shell(strawberry:*)",
+      "Shell(dpkg:*)",
+      "Shell(strings:*)",
+      "Shell(sqlite3:*)",
+      "Shell(tr:*)",
+      "Shell(for f in $(sqlite3 -readonly ~/.local/share/strawberry/strawberry/strawberry.db \"SELECT url FROM songs WHERE lyrics IS NOT NULL AND length(lyrics)>0 LIMIT 3;\"); do echo \"=== $f\"; metaflac --list --block-type=VORBIS_COMMENT \"$f\" 2>/dev/null | grep -iE \"lyric|comment|title|artist\" | head -20; done)"
     ],
     "deny": [],
     "defaultMode": "default"
