@@ -112,6 +112,17 @@ pub struct LibraryTrack {
     pub metadata_status: Option<String>,
 }
 
+/// Minimal track data needed to resolve and validate local lyrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackLyricsContext {
+    pub path: String,
+    pub format: String,
+    pub file_name: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
 /// One file or directory that was skipped while scanning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,6 +202,18 @@ impl Default for QueueState {
             revision: 0,
         }
     }
+}
+
+/// Persisted playback session checkpoint. Restored paused and never autoplay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackSession {
+    pub track_id: Option<i64>,
+    pub entry_id: Option<String>,
+    pub position_ms: u64,
+    /// Monotonic client revision used to reject stale checkpoint writes.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1287,6 +1310,212 @@ impl Library {
             play_order,
             revision,
         })
+    }
+
+    pub fn get_track_audio_location(
+        &self,
+        track_id: i64,
+    ) -> Result<Option<(String, String)>, String> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT path, format FROM tracks WHERE id = ?1",
+            params![track_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn get_track_lyrics_context(
+        &self,
+        track_id: i64,
+    ) -> Result<Option<TrackLyricsContext>, String> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT path, format, file_name, title, artist, album
+               FROM tracks WHERE id = ?1",
+            params![track_id],
+            |row| {
+                Ok(TrackLyricsContext {
+                    path: row.get(0)?,
+                    format: row.get(1)?,
+                    file_name: row.get(2)?,
+                    title: row.get(3)?,
+                    artist: row.get(4)?,
+                    album: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    /// Whether a library track exists and its audio file can currently be
+    /// opened for reading.
+    pub fn check_track_available(&self, track_id: i64) -> Result<bool, String> {
+        let Some((path, _format)) = self.get_track_audio_location(track_id)? else {
+            return Ok(false);
+        };
+        let is_file = fs::metadata(&path)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false);
+        if !is_file {
+            return Ok(false);
+        }
+        Ok(fs::File::open(&path).is_ok())
+    }
+
+    /// Read the saved volume. Missing or non-numeric values return `None`;
+    /// numeric out-of-range values are clamped to 0..=100.
+    pub fn get_saved_volume(&self) -> Result<Option<u8>, String> {
+        let conn = self.connect()?;
+        let Some(raw) = get_setting(&conn, "player_volume")? else {
+            return Ok(None);
+        };
+        let Ok(parsed) = raw.trim().parse::<i64>() else {
+            return Ok(None);
+        };
+        Ok(Some(parsed.clamp(0, 100) as u8))
+    }
+
+    pub fn save_volume(&self, volume: u8) -> Result<(), String> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        let conn = self.connect()?;
+        set_setting(&conn, "player_volume", &volume.min(100).to_string())?;
+        Ok(())
+    }
+
+    pub fn get_playback_session(&self) -> Result<PlaybackSession, String> {
+        let conn = self.connect()?;
+        let track_id = get_setting(&conn, "session_track_id")?
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .filter(|id| *id > 0);
+        let entry_id = get_setting(&conn, "session_entry_id")?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let position_ms = get_setting(&conn, "session_position_ms")?
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let revision = get_setting(&conn, "session_revision")?
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(PlaybackSession {
+            track_id,
+            entry_id,
+            position_ms,
+            revision,
+        })
+    }
+
+    pub fn save_playback_session(&self, session: &PlaybackSession) -> Result<(), String> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let stored_revision = get_setting(&tx, "session_revision")?
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if session.revision > 0 {
+            if session.revision < stored_revision {
+                return Err(format!(
+                    "stale playback session revision {} (stored revision {stored_revision})",
+                    session.revision
+                ));
+            }
+            if session.revision == stored_revision {
+                return Ok(());
+            }
+        }
+        let track_id = session.track_id.filter(|id| *id > 0);
+        let entry_id = session
+            .entry_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        set_setting(
+            &tx,
+            "session_track_id",
+            &track_id.map(|id| id.to_string()).unwrap_or_default(),
+        )?;
+        set_setting(&tx, "session_entry_id", entry_id.unwrap_or(""))?;
+        set_setting(&tx, "session_position_ms", &session.position_ms.to_string())?;
+        if session.revision > 0 {
+            set_setting(&tx, "session_revision", &session.revision.to_string())?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Best-effort checkpoint written during application exit using the
+    /// engine's last successfully loaded track path. Does not advance the
+    /// frontend session revision; only updates the saved values.
+    pub fn save_exit_playback_session(
+        &self,
+        path: Option<&str>,
+        position_ms: u64,
+    ) -> Result<(), String> {
+        let Some(path) = path else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(db_err)?;
+        let track_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM tracks WHERE path = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some(track_id) = track_id else {
+            return Ok(());
+        };
+        let current_entry_id = get_setting(&tx, "queue_current_entry_id")?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let mut entry_id: Option<String> = None;
+        if let Some(current_id) = current_entry_id.as_deref() {
+            let matches: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM queue_entries
+                          WHERE entry_id = ?1 AND track_id = ?2
+                     )",
+                    params![current_id, track_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if matches {
+                entry_id = Some(current_id.to_string());
+            }
+        }
+        if entry_id.is_none() {
+            entry_id = tx
+                .query_row(
+                    "SELECT entry_id FROM queue_entries
+                      WHERE track_id = ?1
+                      ORDER BY position ASC, entry_id ASC
+                      LIMIT 1",
+                    params![track_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+        }
+        set_setting(&tx, "session_track_id", &track_id.to_string())?;
+        set_setting(&tx, "session_entry_id", entry_id.as_deref().unwrap_or(""))?;
+        set_setting(&tx, "session_position_ms", &position_ms.to_string())?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
     }
 
     pub fn save_queue_state(&self, state: &QueueState) -> Result<(), String> {
@@ -2926,6 +3155,168 @@ mod tests {
         let loaded = library.get_queue_state().unwrap();
         assert_eq!(loaded.entries[0].entry_id, "old");
         assert_eq!(loaded.revision, 6);
+    }
+
+    #[test]
+    fn persists_volume_validates_and_clamps_saved_values() {
+        let dir = TestDir::new("volume");
+        let library = open_library(&dir);
+        assert_eq!(library.get_saved_volume().unwrap(), None);
+        library.save_volume(37).unwrap();
+        assert_eq!(library.get_saved_volume().unwrap(), Some(37));
+
+        let reopened = open_library(&dir);
+        assert_eq!(reopened.get_saved_volume().unwrap(), Some(37));
+
+        {
+            let conn = Connection::open(dir.path().join(DATABASE_FILE_NAME)).unwrap();
+            set_setting(&conn, "player_volume", "250").unwrap();
+        }
+        assert_eq!(library.get_saved_volume().unwrap(), Some(100));
+        {
+            let conn = Connection::open(dir.path().join(DATABASE_FILE_NAME)).unwrap();
+            set_setting(&conn, "player_volume", "-4").unwrap();
+        }
+        assert_eq!(library.get_saved_volume().unwrap(), Some(0));
+        {
+            let conn = Connection::open(dir.path().join(DATABASE_FILE_NAME)).unwrap();
+            set_setting(&conn, "player_volume", "loud").unwrap();
+        }
+        assert_eq!(library.get_saved_volume().unwrap(), None);
+        library.save_volume(200).unwrap();
+        assert_eq!(library.get_saved_volume().unwrap(), Some(100));
+    }
+
+    #[test]
+    fn persists_playback_session_with_revision_safety() {
+        let dir = TestDir::new("session");
+        let library = open_library(&dir);
+        assert_eq!(
+            library.get_playback_session().unwrap(),
+            PlaybackSession::default()
+        );
+
+        let first = PlaybackSession {
+            track_id: Some(12),
+            entry_id: Some("entry-a".to_string()),
+            position_ms: 45_000,
+            revision: 3,
+        };
+        library.save_playback_session(&first).unwrap();
+        let reopened = open_library(&dir);
+        assert_eq!(reopened.get_playback_session().unwrap(), first);
+
+        let stale = PlaybackSession {
+            track_id: Some(99),
+            entry_id: Some("entry-old".to_string()),
+            position_ms: 1,
+            revision: 2,
+        };
+        let err = reopened.save_playback_session(&stale).unwrap_err();
+        assert!(err.contains("stale playback session revision"), "{err}");
+        assert_eq!(reopened.get_playback_session().unwrap(), first);
+
+        let next = PlaybackSession {
+            track_id: Some(12),
+            entry_id: Some("entry-a".to_string()),
+            position_ms: 60_000,
+            revision: 4,
+        };
+        reopened.save_playback_session(&next).unwrap();
+        assert_eq!(reopened.get_playback_session().unwrap(), next);
+    }
+
+    #[test]
+    fn exit_checkpoint_saves_current_track_and_position_without_touching_revision() {
+        let (_dir, library, ids) = library_with_test_tracks("exit-session", 2);
+        library
+            .save_queue_state(&QueueState {
+                entries: vec![
+                    QueueEntry {
+                        entry_id: "e1".to_string(),
+                        track_id: ids[0],
+                    },
+                    QueueEntry {
+                        entry_id: "e2".to_string(),
+                        track_id: ids[1],
+                    },
+                ],
+                current_entry_id: Some("e2".to_string()),
+                shuffle: false,
+                repeat_mode: "off".to_string(),
+                play_order: Vec::new(),
+                revision: 4,
+            })
+            .unwrap();
+        let tracks = library.get_tracks().unwrap();
+        let track_one = tracks
+            .iter()
+            .find(|track| track.id == ids[0])
+            .expect("track one");
+        let track_two = tracks
+            .iter()
+            .find(|track| track.id == ids[1])
+            .expect("track two");
+
+        // Exit while a non-current queued track (or detached current) plays.
+        library
+            .save_exit_playback_session(Some(&track_one.path), 54_321)
+            .unwrap();
+        let session = library.get_playback_session().unwrap();
+        assert_eq!(session.track_id, Some(ids[0]));
+        assert_eq!(session.entry_id.as_deref(), Some("e1"));
+        assert_eq!(session.position_ms, 54_321);
+        assert_eq!(session.revision, 0);
+
+        // Current entry is preferred when it matches the playing track.
+        library
+            .save_exit_playback_session(Some(&track_two.path), 9_000)
+            .unwrap();
+        let session = library.get_playback_session().unwrap();
+        assert_eq!(session.track_id, Some(ids[1]));
+        assert_eq!(session.entry_id.as_deref(), Some("e2"));
+        assert_eq!(session.position_ms, 9_000);
+
+        // Unknown/no engine path is a safe no-op.
+        library.save_exit_playback_session(None, 100).unwrap();
+        library
+            .save_exit_playback_session(Some("/not/in/library.wav"), 100)
+            .unwrap();
+        assert_eq!(library.get_playback_session().unwrap().position_ms, 9_000);
+
+        // A newer frontend revision is preserved for subsequent checkpoints.
+        let checkpoint = PlaybackSession {
+            track_id: Some(ids[0]),
+            entry_id: Some("e1".to_string()),
+            position_ms: 20_000,
+            revision: 5,
+        };
+        library.save_playback_session(&checkpoint).unwrap();
+        library
+            .save_exit_playback_session(Some(&track_one.path), 25_000)
+            .unwrap();
+        let session = library.get_playback_session().unwrap();
+        assert_eq!(session.position_ms, 25_000);
+        assert_eq!(session.revision, 5);
+    }
+
+    #[test]
+    fn resolves_track_audio_location_and_availability() {
+        let (dir, library, ids) = library_with_test_tracks("availability", 1);
+        let tracks = library.get_tracks().unwrap();
+        let (path, format) = library
+            .get_track_audio_location(ids[0])
+            .unwrap()
+            .expect("track location");
+        assert_eq!(path, tracks[0].path);
+        assert_eq!(format, "wav");
+        assert!(library.check_track_available(ids[0]).unwrap());
+        assert!(library.get_track_audio_location(999_999).unwrap().is_none());
+        assert!(!library.check_track_available(999_999).unwrap());
+
+        fs::remove_file(&path).unwrap();
+        assert!(!library.check_track_available(ids[0]).unwrap());
+        let _ = dir;
     }
 
     #[test]

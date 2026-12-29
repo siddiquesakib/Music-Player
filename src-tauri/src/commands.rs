@@ -9,7 +9,10 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::audio::{AudioEngine, AudioError, EngineHealth, PlaybackDiagnostics, PlaybackState};
-use crate::library::{Library, LibraryTrack, MusicFolder, Playlist, QueueState, ScanReport};
+use crate::library::{
+    Library, LibraryTrack, MusicFolder, PlaybackSession, Playlist, QueueState, ScanReport,
+};
+use crate::lyrics::{self, LyricsDiagnostics, LyricsDocument, TrackContext};
 
 // Commands are registered by their function name, so their parameter names map
 // to camelCase keys in JavaScript (`positionMs`, `volume`, `path`). Player
@@ -48,6 +51,18 @@ pub async fn player_play_file(
 ) -> Result<PlaybackState, AudioError> {
     let engine = engine.inner().clone();
     run_player_command(engine, move |engine| engine.play(path)).await
+}
+
+/// Start a file at a saved position without audibly playing from zero: the
+/// engine seeks the decoder before prefilling and starting the output stream.
+#[tauri::command]
+pub async fn player_play_file_at(
+    engine: State<'_, AudioEngine>,
+    path: String,
+    position_ms: u64,
+) -> Result<PlaybackState, AudioError> {
+    let engine = engine.inner().clone();
+    run_player_command(engine, move |engine| engine.play_at(path, position_ms)).await
 }
 
 #[tauri::command]
@@ -287,4 +302,101 @@ pub async fn save_queue_state(
 ) -> Result<(), String> {
     let library = library.inner().clone();
     run_library_command(library, move |library| library.save_queue_state(&state)).await
+}
+
+// ---------------------------------------------------------------------------
+// Playback session, volume, and local lyrics commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_saved_volume(library: State<'_, Library>) -> Result<Option<u8>, String> {
+    let library = library.inner().clone();
+    run_library_command(library, |library| library.get_saved_volume()).await
+}
+
+#[tauri::command]
+pub async fn save_volume(library: State<'_, Library>, volume: u8) -> Result<(), String> {
+    let library = library.inner().clone();
+    run_library_command(library, move |library| library.save_volume(volume)).await
+}
+
+#[tauri::command]
+pub async fn get_playback_session(library: State<'_, Library>) -> Result<PlaybackSession, String> {
+    let library = library.inner().clone();
+    run_library_command(library, |library| library.get_playback_session()).await
+}
+
+#[tauri::command]
+pub async fn save_playback_session(
+    library: State<'_, Library>,
+    session: PlaybackSession,
+) -> Result<(), String> {
+    let library = library.inner().clone();
+    run_library_command(library, move |library| {
+        library.save_playback_session(&session)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn check_track_available(
+    library: State<'_, Library>,
+    track_id: i64,
+) -> Result<bool, String> {
+    let library = library.inner().clone();
+    run_library_command(library, move |library| {
+        library.check_track_available(track_id)
+    })
+    .await
+}
+
+fn lyrics_context_for_track(
+    library: &Library,
+    track_id: i64,
+) -> Result<Option<(String, String, TrackContext)>, String> {
+    let Some(context) = library.get_track_lyrics_context(track_id)? else {
+        return Ok(None);
+    };
+    let track_context = TrackContext {
+        title: context.title,
+        artist: context.artist,
+        album: context.album,
+        file_name: Some(context.file_name),
+    };
+    Ok(Some((context.path, context.format, track_context)))
+}
+
+#[tauri::command]
+pub async fn get_track_lyrics(
+    library: State<'_, Library>,
+    track_id: i64,
+) -> Result<LyricsDocument, String> {
+    let library = library.inner().clone();
+    run_library_command(library, move |library| {
+        let Some((path, format, context)) = lyrics_context_for_track(&library, track_id)? else {
+            return Ok(LyricsDocument::not_found(None));
+        };
+        Ok(lyrics::load_lyrics_for_track(std::path::Path::new(&path), &format, &context).document)
+    })
+    .await
+}
+
+/// Developer-facing lyrics discovery report using the same parser/source
+/// selection as normal playback, including rejected candidates and reasons.
+#[tauri::command]
+pub async fn get_track_lyrics_diagnostics(
+    library: State<'_, Library>,
+    track_id: i64,
+) -> Result<LyricsDiagnostics, String> {
+    let library = library.inner().clone();
+    run_library_command(library, move |library| {
+        let Some((path, format, context)) = lyrics_context_for_track(&library, track_id)? else {
+            return Ok(LyricsDiagnostics::default());
+        };
+        Ok(
+            lyrics::load_lyrics_for_track(std::path::Path::new(&path), &format, &context)
+                .diagnostics,
+        )
+    })
+    .await
 }

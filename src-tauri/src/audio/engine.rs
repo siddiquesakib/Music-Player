@@ -226,14 +226,34 @@ impl EngineEmitter for TauriEmitter {
 type Reply = SyncSender<Result<PlaybackState, AudioError>>;
 
 enum EngineCommand {
-    Play { path: String, reply: Reply },
-    Pause { reply: Reply },
-    Resume { reply: Reply },
-    TogglePause { reply: Reply },
-    Stop { reply: Reply },
-    Seek { position_ms: u64, reply: Reply },
-    SetVolume { volume: u8, reply: Reply },
-    Shutdown { reply: Reply },
+    Play {
+        path: String,
+        start_position_ms: u64,
+        reply: Reply,
+    },
+    Pause {
+        reply: Reply,
+    },
+    Resume {
+        reply: Reply,
+    },
+    TogglePause {
+        reply: Reply,
+    },
+    Stop {
+        reply: Reply,
+    },
+    Seek {
+        position_ms: u64,
+        reply: Reply,
+    },
+    SetVolume {
+        volume: u8,
+        reply: Reply,
+    },
+    Shutdown {
+        reply: Reply,
+    },
 }
 
 struct QueuedCommand {
@@ -350,8 +370,24 @@ impl AudioEngine {
     /// Open `path` and start playback. File/output configuration validation
     /// happens before an existing working stream is torn down where practical.
     pub fn play(&self, path: impl Into<String>) -> Result<PlaybackState, AudioError> {
+        self.play_at(path, 0)
+    }
+
+    /// Open `path`, seek the decoder to `position_ms` while the output stream
+    /// is still paused, prefill from that position, and only then start the
+    /// stream. This avoids audibly playing from zero when resuming a restored
+    /// session.
+    pub fn play_at(
+        &self,
+        path: impl Into<String>,
+        position_ms: u64,
+    ) -> Result<PlaybackState, AudioError> {
         let path = path.into();
-        self.request(|reply| EngineCommand::Play { path, reply })
+        self.request(|reply| EngineCommand::Play {
+            path,
+            start_position_ms: position_ms,
+            reply,
+        })
     }
 
     pub fn pause(&self) -> Result<PlaybackState, AudioError> {
@@ -808,8 +844,12 @@ impl Engine {
 
     fn handle_command(&mut self, command: EngineCommand) {
         match command {
-            EngineCommand::Play { path, reply } => {
-                let result = self.command_play(path);
+            EngineCommand::Play {
+                path,
+                start_position_ms,
+                reply,
+            } => {
+                let result = self.command_play(path, start_position_ms);
                 let _ = reply.send(result);
             }
             EngineCommand::Pause { reply } => {
@@ -847,12 +887,16 @@ impl Engine {
         }
     }
 
-    fn command_play(&mut self, path: String) -> Result<PlaybackState, AudioError> {
+    fn command_play(
+        &mut self,
+        path: String,
+        start_position_ms: u64,
+    ) -> Result<PlaybackState, AudioError> {
         let before_status = self.state.status;
         let before_path = self.state.path.clone();
         let before_playback_id = self.state.playback_id;
 
-        match self.handle_play(path) {
+        match self.handle_play(path, start_position_ms) {
             Ok(()) => Ok(self.publish_state()),
             Err(mut error) => {
                 let state_changed = self.state.status != before_status
@@ -1026,9 +1070,12 @@ impl Engine {
         }
     }
 
-    fn handle_play(&mut self, path: String) -> Result<(), AudioError> {
+    fn handle_play(&mut self, path: String, start_position_ms: u64) -> Result<(), AudioError> {
         // Validate/open the new file before disturbing current playback.
-        let decoder = TrackDecoder::open(Path::new(&path))?;
+        let mut decoder = TrackDecoder::open(Path::new(&path))?;
+        // Seek before building/prefilling output so the first audible samples
+        // come from the requested position, not from frame zero.
+        let (seek_base, actual_start_ms) = seek_decoder_to_start(&mut decoder, start_position_ms)?;
         let info = decoder.info().clone();
 
         // Reuse a healthy output stream only when native rate, channel mapping
@@ -1080,7 +1127,7 @@ impl Engine {
         let mut active = ActivePlayback {
             decoder,
             output,
-            seek_base: 0,
+            seek_base,
             pushed_frames: 0,
             decoder_done: false,
             pending: Vec::new(),
@@ -1106,7 +1153,7 @@ impl Engine {
             state_revision: self.state_revision,
             path: Some(path),
             duration_ms: info.duration_ms,
-            position_ms: 0,
+            position_ms: actual_start_ms,
             sample_rate: Some(info.sample_rate),
             bits_per_sample: (info.bits_per_sample > 0).then_some(info.bits_per_sample),
             channels: Some(info.channels),
@@ -1718,6 +1765,37 @@ fn frames_to_ms(frames: u64, sample_rate: u32) -> u64 {
     ((frames as u128 * 1000) / sample_rate) as u64
 }
 
+/// Seek a freshly opened decoder to the requested playback start before any
+/// output stream is started. Returns `(actual_frame, actual_position_ms)`.
+/// Positions at or beyond the end are clamped to the last frame so pressing
+/// Play at a saved end position still has a well-defined last-sample start.
+fn seek_decoder_to_start(
+    decoder: &mut TrackDecoder,
+    start_position_ms: u64,
+) -> Result<(u64, u64), AudioError> {
+    if start_position_ms == 0 {
+        return Ok((0, 0));
+    }
+    let (sample_rate, total_frames) = {
+        let info = decoder.info();
+        (info.sample_rate.max(1), info.total_frames)
+    };
+    let requested =
+        ((start_position_ms as u128 * sample_rate as u128) / 1000).min(u64::MAX as u128) as u64;
+    let target_frame = match total_frames {
+        Some(0) => 0,
+        Some(total) => requested.min(total - 1),
+        None => requested,
+    };
+    let actual_frame = if target_frame > 0 {
+        decoder.seek(target_frame)?
+    } else {
+        0
+    };
+    let actual_ms = frames_to_ms(actual_frame, sample_rate);
+    Ok((actual_frame, actual_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::output::OutputControl;
@@ -1771,6 +1849,58 @@ mod tests {
             completion_gate: CompletionGate::default(),
             shutdown_requested: false,
         }
+    }
+
+    fn write_test_wav(path: &Path, frames: usize) {
+        let channels: u16 = 2;
+        let sample_rate: u32 = 8000;
+        let bits_per_sample: u16 = 16;
+        let data_len = frames * channels as usize * 2;
+        let mut bytes = Vec::with_capacity(44 + data_len);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+        bytes.extend_from_slice(&bits_per_sample.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for index in 0..frames * channels as usize {
+            let sample = ((index % 2000) as i16 - 1000).to_le_bytes();
+            bytes.extend_from_slice(&sample);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn positioned_play_seeks_decoder_before_prefill() {
+        let dir =
+            std::env::temp_dir().join(format!("my-music-player-play-at-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tone.wav");
+        write_test_wav(&path, 800);
+
+        let mut decoder = TrackDecoder::open(&path).unwrap();
+        assert_eq!(seek_decoder_to_start(&mut decoder, 0).unwrap(), (0, 0));
+        drop(decoder);
+
+        // 50 ms at 8 kHz is frame 400; the initial state reports 50 ms, not 0.
+        let mut decoder = TrackDecoder::open(&path).unwrap();
+        assert_eq!(seek_decoder_to_start(&mut decoder, 50).unwrap(), (400, 50));
+        drop(decoder);
+
+        // Positions at or beyond the end clamp to the final frame.
+        let mut decoder = TrackDecoder::open(&path).unwrap();
+        let (frame, ms) = seek_decoder_to_start(&mut decoder, 5_000).unwrap();
+        assert_eq!(frame, 799);
+        assert_eq!(ms, frames_to_ms(799, 8_000));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

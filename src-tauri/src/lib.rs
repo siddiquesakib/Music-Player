@@ -2,6 +2,7 @@ mod artwork;
 mod audio;
 mod commands;
 mod library;
+mod lyrics;
 mod metadata;
 
 use tauri::Manager;
@@ -32,6 +33,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::player_play_file,
+            commands::player_play_file_at,
             commands::player_pause,
             commands::player_resume,
             commands::player_toggle_pause,
@@ -57,12 +59,24 @@ pub fn run() {
             commands::remove_track_from_playlist,
             commands::get_queue_state,
             commands::save_queue_state,
+            commands::get_saved_volume,
+            commands::save_volume,
+            commands::get_playback_session,
+            commands::save_playback_session,
+            commands::check_track_available,
+            commands::get_track_lyrics,
+            commands::get_track_lyrics_diagnostics,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(engine) = app_handle.try_state::<AudioEngine>() {
+                    if let Some(library) = app_handle.try_state::<Library>() {
+                        let state = engine.state();
+                        let _ = library
+                            .save_exit_playback_session(state.path.as_deref(), state.position_ms);
+                    }
                     let _ = engine.shutdown_with_timeout(std::time::Duration::from_millis(900));
                 }
             }
