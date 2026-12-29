@@ -1019,7 +1019,7 @@ mod tests {
             header[4], 0x80,
             "STREAMINFO must be the last metadata block"
         );
-        assert_eq!(header[5] & 0x7f, 0, "block type must be STREAMINFO");
+        assert_eq!(header[4] & 0x7f, 0, "block type must be STREAMINFO");
         assert_eq!(header.len(), 42);
         let file_len = std::fs::metadata(&flac_path).unwrap().len();
         assert!(tail_start > 4 && tail_start < file_len);
