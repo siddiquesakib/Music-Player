@@ -11,6 +11,7 @@ import {
   isStalePlaybackError,
   normalizeAudioError,
 } from "../playbackErrors";
+import { createListenerGroup } from "../listenerRegistry";
 
 const EVENT_STATE = "player://state";
 const EVENT_POSITION = "player://position";
@@ -23,17 +24,6 @@ function errorMessage(err) {
     return err.message;
   }
   return String(err);
-}
-
-function releaseListener(unlisten) {
-  try {
-    const result = unlisten();
-    if (result && typeof result.catch === "function") {
-      result.catch(() => {});
-    }
-  } catch {
-    // Listener cleanup during teardown must never surface an unhandled error.
-  }
 }
 
 /**
@@ -144,60 +134,48 @@ export function useAudioPlayer() {
 
   useEffect(() => {
     let disposed = false;
-    const unlisteners = [];
-
-    const register = async (eventName, handler) => {
-      const unlisten = await listen(eventName, (event) => {
-        if (!disposed) handler(event.payload);
-      });
-      if (disposed) {
-        releaseListener(unlisten);
-      } else {
-        unlisteners.push(unlisten);
-      }
-    };
+    const listeners = createListenerGroup({
+      listen,
+      isDisposed: () => disposed,
+    });
+    const registration = listeners.registerAll({
+      [EVENT_STATE]: (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        const result = tracker.applyStateEvent(payload);
+        applyTrackerResult(result);
+      },
+      [EVENT_POSITION]: (payload) => {
+        if (!payload || !Number.isFinite(payload.positionMs)) return;
+        const result = tracker.applyPositionEvent(payload);
+        applyTrackerResult(result);
+      },
+      [EVENT_ERROR]: (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        publishError(payload, { source: "event" });
+      },
+      [EVENT_TRACK_ENDED]: (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        const playbackId = Number(payload.playbackId);
+        const seq = endedSeqRef.current + 1;
+        endedSeqRef.current = seq;
+        setEndedEvent({
+          seq,
+          playbackId: Number.isFinite(playbackId) ? playbackId : 0,
+          path: typeof payload.path === "string" ? payload.path : null,
+          positionMs: Number(payload.positionMs) || 0,
+          durationMs: Number.isFinite(payload.durationMs)
+            ? payload.durationMs
+            : null,
+        });
+      },
+    });
 
     async function setup() {
       try {
-        await register(EVENT_STATE, (payload) => {
-          if (!payload || typeof payload !== "object") return;
-          const result = tracker.applyStateEvent(payload);
-          applyTrackerResult(result);
-        });
+        // All listeners register concurrently; only after every listener is
+        // ready do we sync initial state, minimizing missed one-shot events.
+        await registration;
         if (disposed) return;
-
-        await register(EVENT_POSITION, (payload) => {
-          if (!payload || !Number.isFinite(payload.positionMs)) return;
-          const result = tracker.applyPositionEvent(payload);
-          applyTrackerResult(result);
-        });
-        if (disposed) return;
-
-        await register(EVENT_ERROR, (payload) => {
-          if (!payload || typeof payload !== "object") return;
-          publishError(payload, { source: "event" });
-        });
-        if (disposed) return;
-
-        await register(EVENT_TRACK_ENDED, (payload) => {
-          if (!payload || typeof payload !== "object") return;
-          const playbackId = Number(payload.playbackId);
-          const seq = endedSeqRef.current + 1;
-          endedSeqRef.current = seq;
-          setEndedEvent({
-            seq,
-            playbackId: Number.isFinite(playbackId) ? playbackId : 0,
-            path: typeof payload.path === "string" ? payload.path : null,
-            positionMs: Number(payload.positionMs) || 0,
-            durationMs: Number.isFinite(payload.durationMs)
-              ? payload.durationMs
-              : null,
-          });
-        });
-        if (disposed) return;
-
-        // Sync once after listeners exist so no event emitted in between is
-        // missed (e.g. when the module remounts during dev reloads).
         const initial = await invoke("player_get_state");
         if (!disposed) {
           const result = tracker.applyResync(initial);
@@ -212,12 +190,16 @@ export function useAudioPlayer() {
 
     return () => {
       disposed = true;
-      unlisteners.forEach(releaseListener);
+      listeners.stop();
     };
   }, [tracker]);
 
-  async function playFile(rawPath) {
+  async function playFile(rawPath, options = {}) {
     const path = typeof rawPath === "string" ? rawPath.trim() : "";
+    const startPositionMs = Math.max(
+      0,
+      Math.round(Number(options?.positionMs) || 0),
+    );
     if (!path) {
       const message = "Enter an absolute path to a .flac or .wav file.";
       const audioError = publishError(
@@ -238,7 +220,13 @@ export function useAudioPlayer() {
     clearError();
 
     try {
-      const next = await invoke("player_play_file", { path });
+      const next =
+        startPositionMs > 0
+          ? await invoke("player_play_file_at", {
+              path,
+              positionMs: startPositionMs,
+            })
+          : await invoke("player_play_file", { path });
       if (!mountedRef.current || requestId !== playRequestRef.current) {
         return {
           ok: false,
@@ -246,8 +234,9 @@ export function useAudioPlayer() {
           stale: true,
         };
       }
-      applyTrackerResult(tracker.applyCommandResponse(token, next));
-      return { ok: true };
+      const applied = tracker.applyCommandResponse(token, next);
+      applyTrackerResult(applied);
+      return { ok: true, state: applied.state };
     } catch (err) {
       if (!mountedRef.current || requestId !== playRequestRef.current) {
         return {

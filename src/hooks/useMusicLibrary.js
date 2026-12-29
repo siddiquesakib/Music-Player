@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { createListenerGroup } from "../listenerRegistry";
 
 const EVENT_SCAN_PROGRESS = "library://scan-progress";
 
@@ -10,17 +11,6 @@ function errorMessage(err) {
     return err.message;
   }
   return String(err);
-}
-
-function releaseListener(unlisten) {
-  try {
-    const result = unlisten();
-    if (result && typeof result.catch === "function") {
-      result.catch(() => {});
-    }
-  } catch {
-    // Listener cleanup during teardown must never surface an unhandled error.
-  }
 }
 
 function normalizeProgress(payload) {
@@ -53,6 +43,7 @@ export function useMusicLibrary() {
   const [folders, setFolders] = useState([]);
   const [tracks, setTracks] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
   const [action, setAction] = useState(null);
   const [progress, setProgress] = useState(null);
   const [report, setReport] = useState(null);
@@ -71,35 +62,30 @@ export function useMusicLibrary() {
     if (!mountedRef.current || seq !== refreshSeqRef.current) return;
     setFolders(Array.isArray(folderList) ? folderList : []);
     setTracks(Array.isArray(trackList) ? trackList : []);
+    setLoaded(true);
   }
 
   useEffect(() => {
     mountedRef.current = true;
     let disposed = false;
-    const unlisteners = [];
-
-    const register = async (eventName, handler) => {
-      const unlisten = await listen(eventName, (event) => {
-        if (!disposed) handler(event.payload);
-      });
-      if (disposed) {
-        releaseListener(unlisten);
-      } else {
-        unlisteners.push(unlisten);
-      }
-    };
+    const listeners = createListenerGroup({
+      listen,
+      isDisposed: () => disposed,
+    });
+    const registration = listeners.registerAll({
+      [EVENT_SCAN_PROGRESS]: (payload) => {
+        if (payload && typeof payload === "object") {
+          setProgress(normalizeProgress(payload));
+        }
+      },
+    });
 
     async function setup() {
       try {
-        await register(EVENT_SCAN_PROGRESS, (payload) => {
-          if (payload && typeof payload === "object") {
-            setProgress(normalizeProgress(payload));
-          }
-        });
+        await registration;
         if (disposed) return;
-
-        // Load the persisted library after listeners exist, so progress
-        // events from any in-flight scan are not missed.
+        // Load the persisted library only after listeners are registered, so
+        // progress events from any in-flight scan are not missed.
         await refresh();
       } catch (err) {
         if (!disposed) setError(errorMessage(err));
@@ -113,7 +99,7 @@ export function useMusicLibrary() {
     return () => {
       disposed = true;
       mountedRef.current = false;
-      unlisteners.forEach(releaseListener);
+      listeners.stop();
     };
   }, []);
 
@@ -212,6 +198,7 @@ export function useMusicLibrary() {
     folders,
     tracks,
     isLoading,
+    loaded,
     action,
     progress,
     report,
