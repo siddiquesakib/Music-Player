@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import Sidebar from "./components/Sidebar";
 import TopBar from "./components/TopBar";
 import TrackList from "./components/TrackList";
@@ -15,7 +16,15 @@ import PlaylistDialog from "./components/PlaylistDialog";
 import ConfirmDialog from "./components/ConfirmDialog";
 import PlaylistPickerDialog from "./components/PlaylistPickerDialog";
 import QueuePanel from "./components/QueuePanel";
+import NowPlayingView from "./components/NowPlayingView";
+import DiagnosticsPanel from "./components/DiagnosticsPanel";
 import Toast from "./components/Toast";
+import {
+  normalizeLyricsDocument,
+  selectLyricsViewState,
+  shouldApplyLyricsResponse,
+} from "./lyricsUtils";
+import { normalizePlayerViewMode } from "./playbackUiUtils";
 import { usePlaybackController } from "./hooks/usePlaybackController";
 import { useMusicLibrary } from "./hooks/useMusicLibrary";
 import { usePlaylists } from "./hooks/usePlaylists";
@@ -69,9 +78,18 @@ function App() {
   const [playlistDialog, setPlaylistDialog] = useState(null);
   const [deletePlaylistId, setDeletePlaylistId] = useState(null);
   const [playlistPickerTrack, setPlaylistPickerTrack] = useState(null);
+  const [nowPlayingMode, setNowPlayingMode] = useState(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [lyricsState, setLyricsState] = useState({
+    trackId: null,
+    loading: false,
+    document: null,
+    error: null,
+  });
 
   const searchInputRef = useRef(null);
   const pendingSearchFocusRef = useRef(false);
+  const lyricsRequestRef = useRef(0);
 
   const toast = useToast();
   const showToast = toast.show;
@@ -79,7 +97,7 @@ function App() {
   const library = useMusicLibrary();
   const player = usePlaybackController({
     libraryTracks: library.tracks,
-    libraryReady: !library.isLoading,
+    libraryReady: library.loaded && !library.isLoading,
     notify: showToast,
   });
   const {
@@ -127,7 +145,7 @@ function App() {
     removeTrackFromPlaylist,
   } = usePlaylists({
     libraryTracks: library.tracks,
-    libraryReady: !library.isLoading,
+    libraryReady: library.loaded && !library.isLoading,
     activePlaylistId: selectedPlaylistId,
     notify: showToast,
   });
@@ -137,6 +155,10 @@ function App() {
 
   const trackById = useMemo(
     () => new Map(library.tracks.map((track) => [track.id, track])),
+    [library.tracks],
+  );
+  const trackByPath = useMemo(
+    () => new Map(library.tracks.map((track) => [track.path, track])),
     [library.tracks],
   );
   const indexedTracks = useMemo(
@@ -218,11 +240,14 @@ function App() {
     [activeQueueEntries, trackById],
   );
 
-  const activeTrack = useMemo(
-    () =>
-      library.tracks.find((track) => track.path === playerState.path) ?? null,
-    [library.tracks, playerState.path],
-  );
+  const currentQueueTrack = useMemo(() => {
+    const entry = queueItems.find((item) => item.entryId === currentEntryId);
+    return entry?.track ?? null;
+  }, [queueItems, currentEntryId]);
+  const activeTrack = useMemo(() => {
+    if (!playerState.path) return null;
+    return trackByPath.get(playerState.path) ?? currentQueueTrack ?? null;
+  }, [playerState.path, trackByPath, currentQueueTrack]);
   const detailsTrack =
     detailsTrackId == null
       ? null
@@ -245,6 +270,83 @@ function App() {
     playlistDialog != null ||
     deletePlaylistId != null ||
     playlistPickerTrack != null;
+  const lyricsEnabled = nowPlayingMode === "lyrics";
+  const activeTrackId = activeTrack?.id ?? null;
+  const activeTrackIdRef = useRef(null);
+  activeTrackIdRef.current = activeTrackId;
+  const lyricsViewState = selectLyricsViewState({
+    activeTrackId,
+    lyricsState,
+    enabled: lyricsEnabled,
+  });
+  const activeLyricsDocument = lyricsViewState.document;
+  const activeLyricsLoading = lyricsViewState.loading;
+  const activeLyricsError = lyricsViewState.error;
+
+  useEffect(() => {
+    if (!lyricsEnabled) return;
+    if (activeTrackId == null) {
+      lyricsRequestRef.current += 1;
+      setLyricsState({
+        trackId: null,
+        loading: false,
+        document: null,
+        error: null,
+      });
+      return;
+    }
+    let cancelled = false;
+    const requestId = lyricsRequestRef.current + 1;
+    lyricsRequestRef.current = requestId;
+    setLyricsState({
+      trackId: activeTrackId,
+      loading: true,
+      document: null,
+      error: null,
+    });
+    invoke("get_track_lyrics", { trackId: activeTrackId })
+      .then((raw) => {
+        if (
+          !shouldApplyLyricsResponse({
+            trackId: activeTrackId,
+            requestId,
+            currentRequestId: lyricsRequestRef.current,
+            currentTrackId: activeTrackIdRef.current,
+            cancelled,
+          })
+        ) {
+          return;
+        }
+        setLyricsState({
+          trackId: activeTrackId,
+          loading: false,
+          document: normalizeLyricsDocument(raw),
+          error: null,
+        });
+      })
+      .catch((err) => {
+        if (
+          !shouldApplyLyricsResponse({
+            trackId: activeTrackId,
+            requestId,
+            currentRequestId: lyricsRequestRef.current,
+            currentTrackId: activeTrackIdRef.current,
+            cancelled,
+          })
+        ) {
+          return;
+        }
+        setLyricsState({
+          trackId: activeTrackId,
+          loading: false,
+          document: normalizeLyricsDocument(null),
+          error: errorMessage(err),
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [lyricsEnabled, activeTrackId]);
 
   // Focus search input after exiting a detail view via Ctrl+F / Cmd+F.
   useEffect(() => {
@@ -260,6 +362,18 @@ function App() {
   useEffect(() => {
     function handleKeyDown(event) {
       if (dialogOpen) return;
+      if (nowPlayingMode || diagnosticsOpen) {
+        if (event.key === "Escape" && detailsTrackId == null) {
+          event.preventDefault();
+          if (nowPlayingMode && queueOpen) {
+            setQueueOpen(false);
+            return;
+          }
+          if (nowPlayingMode) setNowPlayingMode(null);
+          else setDiagnosticsOpen(false);
+        }
+        return;
+      }
       const isFind =
         (event.ctrlKey || event.metaKey) &&
         !event.altKey &&
@@ -311,9 +425,11 @@ function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
     detailsTrackId,
+    diagnosticsOpen,
     dialogOpen,
     inDetailView,
     library.tracks.length,
+    nowPlayingMode,
     queueOpen,
     searchQuery,
   ]);
@@ -389,6 +505,30 @@ function App() {
 
   const handleToggleQueue = useCallback(() => {
     setQueueOpen((open) => !open);
+  }, []);
+
+  const handleOpenNowPlaying = useCallback(() => {
+    setNowPlayingMode(normalizePlayerViewMode("nowplaying"));
+  }, []);
+
+  const handleOpenLyrics = useCallback(() => {
+    setNowPlayingMode(normalizePlayerViewMode("lyrics"));
+  }, []);
+
+  const handleChangeNowPlayingMode = useCallback((mode) => {
+    setNowPlayingMode(normalizePlayerViewMode(mode));
+  }, []);
+
+  const handleCloseNowPlaying = useCallback(() => {
+    setNowPlayingMode(null);
+  }, []);
+
+  const handleOpenDiagnostics = useCallback(() => {
+    setDiagnosticsOpen(true);
+  }, []);
+
+  const handleCloseDiagnostics = useCallback(() => {
+    setDiagnosticsOpen(false);
   }, []);
 
   const handleClosePlaylistDialog = useCallback(() => {
@@ -873,6 +1013,21 @@ function App() {
     !inDetailView &&
     activeView !== "playlists";
 
+  const queuePanel = queueOpen ? (
+    <QueuePanel
+      entries={queueItems}
+      currentEntryId={currentEntryId}
+      isPlaying={isPlaying}
+      upcomingCount={upcomingCount}
+      onClose={handleCloseQueue}
+      onPlayEntry={playQueueEntry}
+      onRemoveEntry={removeFromQueue}
+      onClearQueue={clearQueue}
+      onReorder={reorderQueue}
+      onMove={moveQueueEntry}
+    />
+  ) : null;
+
   return (
     <div className="app">
       <Sidebar
@@ -886,7 +1041,10 @@ function App() {
       />
       <main className="main">
         <div className="main-scroll">
-          <TopBar title={pageTitle} />
+          <TopBar
+            title={pageTitle}
+            onOpenDiagnostics={handleOpenDiagnostics}
+          />
           <LibraryToolbar
             folders={library.folders}
             action={library.action}
@@ -914,20 +1072,7 @@ function App() {
           )}
           {renderContent()}
         </div>
-        {queueOpen && (
-          <QueuePanel
-            entries={queueItems}
-            currentEntryId={currentEntryId}
-            isPlaying={isPlaying}
-            upcomingCount={upcomingCount}
-            onClose={handleCloseQueue}
-            onPlayEntry={playQueueEntry}
-            onRemoveEntry={removeFromQueue}
-            onClearQueue={clearQueue}
-            onReorder={reorderQueue}
-            onMove={moveQueueEntry}
-          />
-        )}
+        {queueOpen && !nowPlayingMode && queuePanel}
       </main>
       <PlayerBar
         playerState={playerState}
@@ -951,9 +1096,56 @@ function App() {
         onToggleShuffle={toggleShuffle}
         onCycleRepeat={cycleRepeat}
         onToggleQueue={handleToggleQueue}
+        onOpenNowPlaying={handleOpenNowPlaying}
+        onOpenLyrics={handleOpenLyrics}
       />
+      {nowPlayingMode && (
+        <NowPlayingView
+          mode={nowPlayingMode}
+          onModeChange={handleChangeNowPlayingMode}
+          onClose={handleCloseNowPlaying}
+          playerState={playerState}
+          activeTrack={activeTrack}
+          error={playerError}
+          audioError={playerAudioError}
+          onRetry={retryPlayback}
+          isLoading={isPlayerLoading}
+          shuffle={shuffle}
+          repeatMode={repeatMode}
+          queueOpen={queueOpen}
+          queueCount={queueCount}
+          upcomingCount={upcomingCount}
+          canNext={canNext}
+          canPrevious={canPrevious}
+          onTogglePlay={togglePlay}
+          onSeek={seek}
+          onSetVolume={setVolume}
+          onPrevious={playPreviousTrack}
+          onNext={playNextTrack}
+          onToggleShuffle={toggleShuffle}
+          onCycleRepeat={cycleRepeat}
+          onToggleQueue={handleToggleQueue}
+          onShowDetails={handleShowDetails}
+          lyricsDocument={activeLyricsDocument}
+          lyricsLoading={activeLyricsLoading}
+          lyricsError={activeLyricsError}
+          queuePanel={queuePanel}
+        />
+      )}
       {detailsTrack && (
         <TrackDetails track={detailsTrack} onClose={handleCloseDetails} />
+      )}
+      {diagnosticsOpen && (
+        <DiagnosticsPanel
+          onClose={handleCloseDiagnostics}
+          audioError={playerAudioError}
+          playerState={playerState}
+          activeTrack={activeTrack}
+          currentEntryId={currentEntryId}
+          queueCount={queueCount}
+          shuffle={shuffle}
+          repeatMode={repeatMode}
+        />
       )}
       {playlistDialog && (
         <PlaylistDialog

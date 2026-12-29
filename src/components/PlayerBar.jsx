@@ -3,6 +3,7 @@ import AlbumArtwork from "./AlbumArtwork";
 import IconButton from "./IconButton";
 import { trackAlbum, trackArtist, trackTitle } from "../trackFormat";
 import { isDeviceError } from "../playbackErrors";
+import { clampSeekTarget, getTransportState } from "../playbackUiUtils";
 
 function repeatLabel(mode) {
   if (mode === "one") return "Repeat one";
@@ -32,6 +33,8 @@ export default function PlayerBar({
   onToggleShuffle,
   onCycleRepeat,
   onToggleQueue,
+  onOpenNowPlaying = null,
+  onOpenLyrics = null,
 }) {
   const [seekDraftMs, setSeekDraftMs] = useState(null);
   const seekDraftRef = useRef(null);
@@ -51,22 +54,27 @@ export default function PlayerBar({
     setSeekDraftMs(null);
   }, [playerState.path]);
 
-  const status = playerState.status;
-  const hasTrack = Boolean(playerState.path);
-  const isPlaying = status === "playing";
-  const durationMs = playerState.durationMs ?? 0;
-  const seekable =
-    hasTrack && durationMs > 0 && status !== "stopped" && !isLoading;
-  const canTogglePlay =
-    !isLoading &&
-    (isPlaying ||
-      status === "paused" ||
-      (status === "stopped" && (hasTrack || queueCount > 0)));
-
-  const positionMs = playerState.positionMs ?? 0;
-  const clampedPositionMs =
-    durationMs > 0 ? Math.min(positionMs, durationMs) : Math.max(0, positionMs);
+  const {
+    hasTrack,
+    isPlaying,
+    durationMs,
+    clampedPositionMs,
+    seekable,
+    canTogglePlay,
+  } = getTransportState({
+    playerState,
+    hasActiveTrack: Boolean(activeTrack),
+    isLoading,
+    queueCount,
+  });
   const displayedMs = seekDraftMs ?? clampedPositionMs;
+  const progressPercent =
+    durationMs > 0
+      ? Math.min(
+          100,
+          Math.max(0, (Math.min(displayedMs, durationMs) / durationMs) * 100),
+        )
+      : 0;
   const title = hasTrack
     ? activeTrack
       ? trackTitle(activeTrack)
@@ -80,7 +88,7 @@ export default function PlayerBar({
   function handleSeekChange(event) {
     const value = Number(event.target.value);
     if (!Number.isFinite(value)) return;
-    const clamped = Math.max(0, Math.min(durationMs, value));
+    const clamped = clampSeekTarget(value, durationMs);
     seekDraftRef.current = clamped;
     setSeekDraftMs(clamped);
   }
@@ -240,6 +248,25 @@ export default function PlayerBar({
               </span>
             )}
           </IconButton>
+          <IconButton
+            label="Open Lyrics"
+            onClick={onOpenLyrics}
+            className="player-lyrics-button"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 6h16M4 11h11M4 16h14M4 21h8" />
+            </svg>
+          </IconButton>
+          <IconButton
+            label="Open Now Playing"
+            onClick={onOpenNowPlaying}
+            className="player-expand-button"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="m7 14 5-5 5 5" />
+              <path d="M12 9v11" />
+            </svg>
+          </IconButton>
         </div>
         <div className="player-progress">
           <span className="player-time">
@@ -261,6 +288,7 @@ export default function PlayerBar({
             disabled={!seekable}
             aria-label="Seek"
             aria-valuetext={hasTrack ? formatTime(displayedMs) : undefined}
+            style={{ "--range-progress": `${progressPercent}%` }}
           />
           <span className="player-time">
             {durationMs > 0 ? formatTime(durationMs) : "--:--"}
@@ -283,6 +311,7 @@ export default function PlayerBar({
           onChange={(e) => onSetVolume(Number(e.target.value))}
           aria-label="Volume"
           aria-valuetext={`${playerState.volume}%`}
+          style={{ "--range-progress": `${playerState.volume}%` }}
         />
       </div>
     </footer>

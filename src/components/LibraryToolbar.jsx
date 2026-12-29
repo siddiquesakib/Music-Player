@@ -1,4 +1,6 @@
-export default function LibraryToolbar({
+import { memo } from "react";
+
+function LibraryToolbar({
   folders,
   action,
   progress,
@@ -136,3 +138,5 @@ export default function LibraryToolbar({
     </section>
   );
 }
+
+export default memo(LibraryToolbar);
