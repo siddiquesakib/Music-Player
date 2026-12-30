@@ -376,8 +376,10 @@ function LibraryControls({
   onSortChange,
   showSort = true,
   resultSummary,
+  selectionBar = null,
 }) {
   const activeFilterCount = countActiveFilters(filters);
+  const sectionRef = useRef(null);
 
   const artistOptions = useMemo(
     () => [{ value: "", label: "All artists" }, ...filterOptions.artists],
@@ -399,8 +401,40 @@ function LibraryControls({
     });
   }
 
+  useLayoutEffect(() => {
+    const node = sectionRef.current;
+    const scroller = node?.closest(".main-scroll");
+    if (!node || !scroller) return undefined;
+    function updateStickyOffset() {
+      const height = Math.ceil(node.getBoundingClientRect().height);
+      scroller.style.setProperty(
+        "--library-controls-sticky-height",
+        `${height}px`,
+      );
+    }
+    updateStickyOffset();
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(updateStickyOffset)
+        : null;
+    if (observer) {
+      observer.observe(node);
+    } else {
+      window.addEventListener("resize", updateStickyOffset);
+    }
+    return () => {
+      if (observer) observer.disconnect();
+      else window.removeEventListener("resize", updateStickyOffset);
+      scroller.style.removeProperty("--library-controls-sticky-height");
+    };
+  }, []);
+
   return (
-    <section className="library-controls" aria-label="Search, filter, and sort">
+    <section
+      ref={sectionRef}
+      className="library-controls"
+      aria-label="Search, filter, and sort"
+    >
       <div className="library-controls-top">
         <div className={`search-field${query ? " has-query" : ""}`}>
           <svg
@@ -603,6 +637,7 @@ function LibraryControls({
           </span>
         )}
       </div>
+      {selectionBar}
     </section>
   );
 }

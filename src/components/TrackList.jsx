@@ -41,18 +41,48 @@ function TrackList({
   selectedTrackId = null,
   showTrackNumber = false,
   showArtwork = true,
+  selectionEnabled = false,
+  selectedTrackIdSet = null,
+  allSelected = false,
+  someSelected = false,
   sort = null,
   onSortChange = null,
   trackActions = null,
   onSelect,
+  onToggleSelect,
+  onToggleSelectAll,
   onShowDetails,
 }) {
   const sortable = Boolean(sort && onSortChange);
-  const headerClass = `track-list-header${showTrackNumber ? " track-list-header-numbered" : ""}${!showArtwork ? " track-list-header-no-art" : ""}`;
+  const headerClass = `track-list-header${selectionEnabled ? " track-list-header-selectable" : ""}${showTrackNumber ? " track-list-header-numbered" : ""}${!showArtwork ? " track-list-header-no-art" : ""}`;
 
   return (
     <div className="track-list">
       <div className={headerClass}>
+        {selectionEnabled && (
+          <span className="track-select-header">
+            <input
+              type="checkbox"
+              className="track-select-checkbox"
+              checked={allSelected}
+              ref={(input) => {
+                if (input) {
+                  input.indeterminate = Boolean(someSelected && !allSelected);
+                }
+              }}
+              onChange={() => onToggleSelectAll?.()}
+              disabled={tracks.length === 0}
+              aria-label={
+                allSelected
+                  ? "Deselect all shown tracks"
+                  : "Select all shown tracks"
+              }
+              title={
+                allSelected ? "Deselect all shown tracks" : "Select all shown tracks"
+              }
+            />
+          </span>
+        )}
         {showTrackNumber && <span className="track-number">#</span>}
         {showArtwork && <span />}
         {sortable ? (
@@ -111,8 +141,15 @@ function TrackList({
           isSelected={selectedTrackId != null && track.id === selectedTrackId}
           showTrackNumber={showTrackNumber}
           showArtwork={showArtwork}
+          selectionEnabled={selectionEnabled}
+          isChecked={
+            selectionEnabled &&
+            selectedTrackIdSet != null &&
+            selectedTrackIdSet.has(track.id)
+          }
           actions={trackActions}
           onSelect={onSelect}
+          onToggleSelect={onToggleSelect}
           onShowDetails={onShowDetails}
         />
       ))}

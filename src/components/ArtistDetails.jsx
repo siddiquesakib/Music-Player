@@ -13,7 +13,13 @@ function ArtistDetails({
   onBack,
   onOpenAlbum,
   trackActions = null,
+  selectionEnabled = false,
+  selectedTrackIdSet = null,
+  allSelected = false,
+  someSelected = false,
   onSelectTrack,
+  onToggleTrackSelection,
+  onToggleSelectAll,
   onAddToQueue = null,
   onShowDetails,
 }) {
@@ -100,8 +106,14 @@ function ArtistDetails({
           isPlaying={isPlaying}
           selectedTrackId={selectedTrackId}
           showArtwork
+          selectionEnabled={selectionEnabled}
+          selectedTrackIdSet={selectedTrackIdSet}
+          allSelected={allSelected}
+          someSelected={someSelected}
           trackActions={trackActions}
           onSelect={onSelectTrack}
+          onToggleSelect={onToggleTrackSelection}
+          onToggleSelectAll={onToggleSelectAll}
           onShowDetails={onShowDetails}
         />
       </div>

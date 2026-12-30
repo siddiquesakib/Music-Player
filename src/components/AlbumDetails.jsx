@@ -12,7 +12,13 @@ function AlbumDetails({
   onBack,
   onOpenArtist,
   trackActions = null,
+  selectionEnabled = false,
+  selectedTrackIdSet = null,
+  allSelected = false,
+  someSelected = false,
   onSelectTrack,
+  onToggleTrackSelection,
+  onToggleSelectAll,
   onAddToQueue = null,
   onShowDetails,
 }) {
@@ -92,8 +98,14 @@ function AlbumDetails({
         selectedTrackId={selectedTrackId}
         showTrackNumber
         showArtwork
+        selectionEnabled={selectionEnabled}
+        selectedTrackIdSet={selectedTrackIdSet}
+        allSelected={allSelected}
+        someSelected={someSelected}
         trackActions={trackActions}
         onSelect={onSelectTrack}
+        onToggleSelect={onToggleTrackSelection}
+        onToggleSelectAll={onToggleSelectAll}
         onShowDetails={onShowDetails}
       />
     </section>

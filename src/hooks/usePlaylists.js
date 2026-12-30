@@ -144,6 +144,24 @@ export function usePlaylists({
     [loadActiveTracks, refreshPlaylists],
   );
 
+  const addTracksToPlaylists = useCallback(
+    async (playlistIds, trackIds) => {
+      const result = await invoke("add_tracks_to_playlists", {
+        playlistIds,
+        trackIds,
+      });
+      await refreshPlaylists();
+      if (
+        activeIdRef.current != null &&
+        playlistIds.includes(activeIdRef.current)
+      ) {
+        await loadActiveTracks(activeIdRef.current);
+      }
+      return result;
+    },
+    [loadActiveTracks, refreshPlaylists],
+  );
+
   const removeTrackFromPlaylist = useCallback(
     async (playlistId, trackId) => {
       const playlist = await invoke("remove_track_from_playlist", {
@@ -176,6 +194,7 @@ export function usePlaylists({
     renamePlaylist,
     deletePlaylist,
     addTrackToPlaylist,
+    addTracksToPlaylists,
     removeTrackFromPlaylist,
     getPlaylistTrackIds,
   };
