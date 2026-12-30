@@ -14,6 +14,7 @@ function ArtistDetails({
   onOpenAlbum,
   trackActions = null,
   onSelectTrack,
+  onAddToQueue = null,
   onShowDetails,
 }) {
   if (!artist) return null;
@@ -61,9 +62,20 @@ function ArtistDetails({
                 type="button"
                 className="library-button library-button-primary"
                 onClick={() => onSelectTrack(artist.tracks[0])}
+                title="Play this artist's tracks"
               >
-                Play
+                Play artist
               </button>
+              {onAddToQueue && (
+                <button
+                  type="button"
+                  className="library-button"
+                  onClick={onAddToQueue}
+                  title="Add this artist's tracks to the play queue"
+                >
+                  Add artist to queue
+                </button>
+              )}
             </div>
           )}
         </div>

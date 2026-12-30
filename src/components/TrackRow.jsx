@@ -30,7 +30,7 @@ function TrackRow({
     .join(" ");
 
   return (
-    <div className={rowClasses}>
+    <div className={rowClasses} data-track-id={track.id}>
       <button
         type="button"
         className={`track-row-main${showTrackNumber ? " track-row-main-numbered" : ""}`}

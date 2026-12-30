@@ -426,6 +426,7 @@ function LibraryControls({
             onChange={(event) => onQueryChange(event.target.value)}
             placeholder="Search library…"
             aria-label="Search music library"
+            title="Search library (Ctrl+F)"
             spellCheck={false}
           />
           {query ? (

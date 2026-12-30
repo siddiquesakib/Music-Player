@@ -14,6 +14,7 @@ function Sidebar({
   activePlaylistId = null,
   onSelectPlaylist,
   onCreatePlaylist,
+  onOpenSettings,
 }) {
   return (
     <aside className="sidebar">
@@ -45,7 +46,7 @@ function Sidebar({
             type="button"
             className="sidebar-add-button"
             aria-label="Create playlist"
-            title="Create playlist"
+            title="Create playlist (Ctrl+N)"
             onClick={onCreatePlaylist}
           >
             +
@@ -79,6 +80,16 @@ function Sidebar({
           </div>
         )}
       </section>
+
+      <div className="sidebar-footer">
+        <button
+          type="button"
+          className="sidebar-item sidebar-settings-button"
+          onClick={onOpenSettings}
+        >
+          Settings
+        </button>
+      </div>
     </aside>
   );
 }

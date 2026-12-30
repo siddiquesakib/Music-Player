@@ -24,6 +24,7 @@ function LibraryToolbar({
           className="library-button library-button-primary"
           onClick={onAddFolder}
           disabled={busy}
+          title="Add music folder (Ctrl+O)"
         >
           {addLabel}
         </button>

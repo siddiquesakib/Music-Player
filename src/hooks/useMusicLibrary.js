@@ -181,14 +181,16 @@ export function useMusicLibrary() {
   }
 
   async function removeFolder(folderId) {
-    if (!beginAction("removing")) return;
+    if (!beginAction("removing")) return false;
     setError(null);
     try {
       await invoke("remove_music_folder", { folderId });
       await refresh();
       if (mountedRef.current) setReport(null);
+      return true;
     } catch (err) {
       if (mountedRef.current) setError(errorMessage(err));
+      return false;
     } finally {
       endAction();
     }

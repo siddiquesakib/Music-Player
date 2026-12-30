@@ -13,6 +13,7 @@ function ConfirmDialog({
   message,
   confirmLabel = "Confirm",
   danger = false,
+  hideCancel = false,
   onConfirm,
   onClose,
 }) {
@@ -41,7 +42,7 @@ function ConfirmDialog({
     setError(null);
     try {
       await onConfirm?.();
-      onClose?.();
+      if (!hideCancel) onClose?.();
     } catch (err) {
       setError(errorMessage(err));
       setSubmitting(false);
@@ -71,14 +72,16 @@ function ConfirmDialog({
           </p>
         )}
         <div className="dialog-actions">
-          <button
-            type="button"
-            className="library-button"
-            onClick={onClose}
-            disabled={submitting}
-          >
-            Cancel
-          </button>
+          {!hideCancel && (
+            <button
+              type="button"
+              className="library-button"
+              onClick={onClose}
+              disabled={submitting}
+            >
+              Cancel
+            </button>
+          )}
           <button
             ref={confirmRef}
             type="button"

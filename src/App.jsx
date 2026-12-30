@@ -18,12 +18,32 @@ import PlaylistPickerDialog from "./components/PlaylistPickerDialog";
 import QueuePanel from "./components/QueuePanel";
 import NowPlayingView from "./components/NowPlayingView";
 import DiagnosticsPanel from "./components/DiagnosticsPanel";
+import LyricsEditor from "./components/LyricsEditor";
+import SettingsPanel from "./components/SettingsPanel";
 import Toast from "./components/Toast";
 import {
+  clampSyncOffset,
+  documentToEditableText,
+  hasLyrics,
+  lyricsSourceIndicator,
   normalizeLyricsDocument,
   selectLyricsViewState,
   shouldApplyLyricsResponse,
 } from "./lyricsUtils";
+import {
+  DEFAULT_APP_SETTINGS,
+  normalizeAppSettings,
+  settingCommandValue,
+  updateSettingsFromKey,
+} from "./settingsUtils";
+import {
+  SEEK_STEP_MS,
+  VOLUME_STEP,
+  clampSeekStep,
+  clampVolumeStep,
+  resolveShortcutCommand,
+  toggleMuteVolume,
+} from "./keyboardShortcuts";
 import { normalizePlayerViewMode } from "./playbackUiUtils";
 import { usePlaybackController } from "./hooks/usePlaybackController";
 import { useMusicLibrary } from "./hooks/useMusicLibrary";
@@ -80,16 +100,41 @@ function App() {
   const [playlistPickerTrack, setPlaylistPickerTrack] = useState(null);
   const [nowPlayingMode, setNowPlayingMode] = useState(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [appSettings, setAppSettings] = useState(DEFAULT_APP_SETTINGS);
+  const [lyricsEditor, setLyricsEditor] = useState(null);
+  const [lyricsRemoveTrack, setLyricsRemoveTrack] = useState(null);
+  const [lyricsSyncBusy, setLyricsSyncBusy] = useState(false);
+  const [clearQueueConfirmOpen, setClearQueueConfirmOpen] = useState(false);
+  const [removeFolderTarget, setRemoveFolderTarget] = useState(null);
+  const [restoreBackupInfo, setRestoreBackupInfo] = useState(null);
+  const [restoreComplete, setRestoreComplete] = useState(null);
+  const [detailsAvailability, setDetailsAvailability] = useState({
+    trackId: null,
+    loading: false,
+    available: null,
+  });
   const [lyricsState, setLyricsState] = useState({
     trackId: null,
     loading: false,
     document: null,
     error: null,
   });
+  const [detailsLyrics, setDetailsLyrics] = useState({
+    trackId: null,
+    loading: false,
+    document: null,
+    diagnostics: null,
+    error: null,
+  });
 
   const searchInputRef = useRef(null);
   const pendingSearchFocusRef = useRef(false);
   const lyricsRequestRef = useRef(0);
+  const detailsLyricsRequestRef = useRef(0);
+  const detailsAvailabilityRequestRef = useRef(0);
+  const muteRestoreRef = useRef(100);
+  const keyboardRef = useRef({});
 
   const toast = useToast();
   const showToast = toast.show;
@@ -114,6 +159,7 @@ function App() {
     togglePlay,
     seek,
     setVolume,
+    stop: stopPlayback,
     toggleShuffle,
     cycleRepeat,
     next: playNextTrack,
@@ -252,6 +298,18 @@ function App() {
     detailsTrackId == null
       ? null
       : library.tracks.find((track) => track.id === detailsTrackId) ?? null;
+  const detailsLyricsForTrack =
+    detailsTrack == null
+      ? null
+      : detailsLyrics.trackId === detailsTrack.id
+        ? detailsLyrics
+        : {
+            trackId: detailsTrack.id,
+            loading: true,
+            document: null,
+            diagnostics: null,
+            error: null,
+          };
   const deletePlaylistTarget =
     deletePlaylistId != null
       ? playlists.find((playlist) => playlist.id === deletePlaylistId) ?? null
@@ -269,22 +327,30 @@ function App() {
   const dialogOpen =
     playlistDialog != null ||
     deletePlaylistId != null ||
-    playlistPickerTrack != null;
+    playlistPickerTrack != null ||
+    settingsOpen ||
+    lyricsEditor != null ||
+    lyricsRemoveTrack != null ||
+    clearQueueConfirmOpen ||
+    removeFolderTarget != null ||
+    restoreBackupInfo != null ||
+    restoreComplete != null;
   const lyricsEnabled = nowPlayingMode === "lyrics";
+  const lyricsRequested = lyricsEnabled || settingsOpen;
   const activeTrackId = activeTrack?.id ?? null;
   const activeTrackIdRef = useRef(null);
   activeTrackIdRef.current = activeTrackId;
   const lyricsViewState = selectLyricsViewState({
     activeTrackId,
     lyricsState,
-    enabled: lyricsEnabled,
+    enabled: lyricsRequested,
   });
   const activeLyricsDocument = lyricsViewState.document;
   const activeLyricsLoading = lyricsViewState.loading;
   const activeLyricsError = lyricsViewState.error;
 
   useEffect(() => {
-    if (!lyricsEnabled) return;
+    if (!lyricsRequested) return;
     if (activeTrackId == null) {
       lyricsRequestRef.current += 1;
       setLyricsState({
@@ -346,7 +412,182 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [lyricsEnabled, activeTrackId]);
+  }, [lyricsRequested, activeTrackId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke("get_app_settings")
+      .then(async (raw) => {
+        const normalized = normalizeAppSettings(raw);
+        if (cancelled) return;
+        setAppSettings(normalized);
+        if (!normalized.outputDeviceId) return;
+        try {
+          const snapshot = await invoke("player_list_output_devices");
+          if (cancelled || !snapshot) return;
+          if (
+            snapshot.selectedDeviceAvailable === false ||
+            snapshot.fallbackReason
+          ) {
+            showToast(
+              snapshot.fallbackReason ||
+                "The selected audio output device is unavailable; the system default will be used.",
+              "info",
+            );
+          }
+        } catch {
+          // Device enumeration can fail on backends without a host; the
+          // Output diagnostics and Settings panel surface that on demand.
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
+
+  useEffect(() => {
+    if (detailsTrackId == null) {
+      detailsLyricsRequestRef.current += 1;
+      setDetailsLyrics({
+        trackId: null,
+        loading: false,
+        document: null,
+        diagnostics: null,
+        error: null,
+      });
+      return;
+    }
+    let cancelled = false;
+    const requestId = detailsLyricsRequestRef.current + 1;
+    detailsLyricsRequestRef.current = requestId;
+    setDetailsLyrics({
+      trackId: detailsTrackId,
+      loading: true,
+      document: null,
+      diagnostics: null,
+      error: null,
+    });
+    Promise.all([
+      invoke("get_track_lyrics", { trackId: detailsTrackId }),
+      invoke("get_track_lyrics_diagnostics", { trackId: detailsTrackId }),
+    ])
+      .then(([rawDocument, rawDiagnostics]) => {
+        if (cancelled || requestId !== detailsLyricsRequestRef.current) return;
+        setDetailsLyrics({
+          trackId: detailsTrackId,
+          loading: false,
+          document: normalizeLyricsDocument(rawDocument),
+          diagnostics:
+            rawDiagnostics && typeof rawDiagnostics === "object"
+              ? rawDiagnostics
+              : null,
+          error: null,
+        });
+      })
+      .catch((err) => {
+        if (cancelled || requestId !== detailsLyricsRequestRef.current) return;
+        setDetailsLyrics({
+          trackId: detailsTrackId,
+          loading: false,
+          document: normalizeLyricsDocument(null),
+          diagnostics: null,
+          error: errorMessage(err),
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [detailsTrackId]);
+
+  useEffect(() => {
+    if (detailsTrackId == null) {
+      detailsAvailabilityRequestRef.current += 1;
+      setDetailsAvailability({ trackId: null, loading: false, available: null });
+      return;
+    }
+    let cancelled = false;
+    const requestId = detailsAvailabilityRequestRef.current + 1;
+    detailsAvailabilityRequestRef.current = requestId;
+    setDetailsAvailability({
+      trackId: detailsTrackId,
+      loading: true,
+      available: null,
+    });
+    invoke("check_track_available", { trackId: detailsTrackId })
+      .then((available) => {
+        if (cancelled || requestId !== detailsAvailabilityRequestRef.current) return;
+        setDetailsAvailability({
+          trackId: detailsTrackId,
+          loading: false,
+          available: Boolean(available),
+        });
+      })
+      .catch(() => {
+        if (cancelled || requestId !== detailsAvailabilityRequestRef.current) return;
+        setDetailsAvailability({
+          trackId: detailsTrackId,
+          loading: false,
+          available: null,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [detailsTrackId]);
+
+  const loadLyricsForTrack = useCallback(
+    async (trackId, { clear = false } = {}) => {
+      if (trackId == null || activeTrackIdRef.current !== trackId) return;
+      const requestId = lyricsRequestRef.current + 1;
+      lyricsRequestRef.current = requestId;
+      if (clear) {
+        setLyricsState({
+          trackId,
+          loading: true,
+          document: null,
+          error: null,
+        });
+      }
+      try {
+        const raw = await invoke("get_track_lyrics", { trackId });
+        if (
+          !shouldApplyLyricsResponse({
+            trackId,
+            requestId,
+            currentRequestId: lyricsRequestRef.current,
+            currentTrackId: activeTrackIdRef.current,
+          })
+        ) {
+          return;
+        }
+        setLyricsState({
+          trackId,
+          loading: false,
+          document: normalizeLyricsDocument(raw),
+          error: null,
+        });
+      } catch (err) {
+        if (
+          !shouldApplyLyricsResponse({
+            trackId,
+            requestId,
+            currentRequestId: lyricsRequestRef.current,
+            currentTrackId: activeTrackIdRef.current,
+          })
+        ) {
+          return;
+        }
+        setLyricsState({
+          trackId,
+          loading: false,
+          document: normalizeLyricsDocument(null),
+          error: errorMessage(err),
+        });
+      }
+    },
+    [],
+  );
 
   // Focus search input after exiting a detail view via Ctrl+F / Cmd+F.
   useEffect(() => {
@@ -357,81 +598,25 @@ function App() {
     }
   }, [inDetailView]);
 
-  // Global keyboard shortcuts: Ctrl+F / Cmd+F focuses search; Escape closes
-  // the queue / clears search when no modal dialog is open.
-  useEffect(() => {
-    function handleKeyDown(event) {
-      if (dialogOpen) return;
-      if (nowPlayingMode || diagnosticsOpen) {
-        if (event.key === "Escape" && detailsTrackId == null) {
-          event.preventDefault();
-          if (nowPlayingMode && queueOpen) {
-            setQueueOpen(false);
-            return;
-          }
-          if (nowPlayingMode) setNowPlayingMode(null);
-          else setDiagnosticsOpen(false);
-        }
-        return;
-      }
-      const isFind =
-        (event.ctrlKey || event.metaKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "f";
-
-      if (isFind) {
-        if (detailsTrackId != null) return;
-        if (library.tracks.length === 0) return;
-        event.preventDefault();
-        if (inDetailView) {
-          pendingSearchFocusRef.current = true;
-          setSelectedAlbumId(null);
-          setSelectedArtistKey(null);
-          setSelectedPlaylistId(null);
-          setAlbumBackTarget(null);
-          setArtistBackTarget(null);
-        } else {
-          searchInputRef.current?.focus();
-          searchInputRef.current?.select();
-        }
-        return;
-      }
-
-      if (event.key === "Escape") {
-        if (detailsTrackId != null) return;
-        if (queueOpen) {
-          event.preventDefault();
-          setQueueOpen(false);
-          return;
-        }
-        const input = searchInputRef.current;
-        const isSearchFocused = input && document.activeElement === input;
-        if (isSearchFocused) {
-          if (searchQuery) {
-            event.preventDefault();
-            setSearchQuery("");
-          } else {
-            input.blur();
-          }
-        } else if (searchQuery) {
-          event.preventDefault();
-          setSearchQuery("");
-        }
-      }
-    }
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+  const keyboardTrackList = useMemo(() => {
+    if (detailsTrackId != null || nowPlayingMode || diagnosticsOpen) return null;
+    if (inAlbumDetail) return selectedAlbum?.tracks ?? [];
+    if (inArtistDetail) return selectedArtist?.tracks ?? [];
+    if (inPlaylistDetail) return playlistTracks;
+    if (activeView === "songs") return sortedTracks;
+    return null;
   }, [
+    activeView,
     detailsTrackId,
     diagnosticsOpen,
-    dialogOpen,
-    inDetailView,
-    library.tracks.length,
+    inAlbumDetail,
+    inArtistDetail,
+    inPlaylistDetail,
     nowPlayingMode,
-    queueOpen,
-    searchQuery,
+    playlistTracks,
+    selectedAlbum,
+    selectedArtist,
+    sortedTracks,
   ]);
 
   const handleSelectNav = useCallback((view) => {
@@ -530,6 +715,282 @@ function App() {
   const handleCloseDiagnostics = useCallback(() => {
     setDiagnosticsOpen(false);
   }, []);
+
+  const handleOpenSettings = useCallback(() => {
+    setSettingsOpen(true);
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+  }, []);
+
+  const handleSaveSetting = useCallback(async (key, value) => {
+    const commandValue = settingCommandValue(key, value);
+    await invoke("save_app_setting", { key, value: commandValue });
+    setAppSettings((previous) => updateSettingsFromKey(previous, key, value));
+  }, []);
+
+  const handleOutputDeviceChange = useCallback((deviceId) => {
+    setAppSettings((previous) => ({
+      ...previous,
+      outputDeviceId: deviceId || null,
+    }));
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    const next = toggleMuteVolume(playerState.volume, muteRestoreRef.current);
+    muteRestoreRef.current = next.restoreVolume;
+    void setVolume(next.volume);
+  }, [playerState.volume, setVolume]);
+
+  const handleAddAlbumToQueue = useCallback(() => {
+    if (!selectedAlbum?.tracks?.length) return;
+    addTracksToQueue(selectedAlbum.tracks);
+    showToast(
+      `Added ${pluralize(
+        selectedAlbum.tracks.length,
+        "track",
+        "tracks",
+      )} from “${selectedAlbum.title}” to the queue.`,
+      "info",
+    );
+  }, [addTracksToQueue, selectedAlbum, showToast]);
+
+  const handleAddArtistToQueue = useCallback(() => {
+    if (!selectedArtist?.tracks?.length) return;
+    addTracksToQueue(selectedArtist.tracks);
+    showToast(
+      `Added ${pluralize(
+        selectedArtist.tracks.length,
+        "track",
+        "tracks",
+      )} by ${selectedArtist.name} to the queue.`,
+      "info",
+    );
+  }, [addTracksToQueue, selectedArtist, showToast]);
+
+  const handleRequestClearQueue = useCallback(() => {
+    if (queueCount > 0) setClearQueueConfirmOpen(true);
+  }, [queueCount]);
+
+  const handleConfirmClearQueue = useCallback(async () => {
+    clearQueue();
+    setClearQueueConfirmOpen(false);
+    showToast("Play queue cleared.", "info");
+  }, [clearQueue, showToast]);
+
+  const handleRequestRemoveFolder = useCallback(
+    (folderId) => {
+      const folder = library.folders.find((item) => item.id === folderId);
+      if (folder) setRemoveFolderTarget(folder);
+    },
+    [library.folders],
+  );
+
+  const handleConfirmRemoveFolder = useCallback(async () => {
+    const target = removeFolderTarget;
+    if (!target) return;
+    const removed = await library.removeFolder(target.id);
+    setRemoveFolderTarget(null);
+    if (removed !== false) {
+      showToast(
+        "Folder removed from the library index. Music files were not deleted.",
+        "info",
+      );
+    }
+  }, [library, removeFolderTarget, showToast]);
+
+  const handleCreateBackup = useCallback(async () => {
+    const result = await invoke("create_app_backup");
+    if (!result) return null;
+    showToast(`Backup saved: ${result.fileName}`, "info");
+    return result;
+  }, [showToast]);
+
+  const handleChooseRestoreBackup = useCallback(async () => {
+    const info = await invoke("pick_app_backup");
+    if (!info) return null;
+    setSettingsOpen(false);
+    setRestoreBackupInfo(info);
+    return info;
+  }, []);
+
+  const handleConfirmRestoreBackup = useCallback(async () => {
+    const info = restoreBackupInfo;
+    if (!info) return;
+    try {
+      await stopPlayback();
+    } catch {
+      // Restoring application data can still proceed if stopping playback
+      // reports that no track is active.
+    }
+    const result = await invoke("restore_app_backup", {
+      backupPath: info.path,
+    });
+    setRestoreBackupInfo(null);
+    setRestoreComplete(result);
+  }, [restoreBackupInfo, stopPlayback]);
+
+  const reloadAfterRestore = useCallback(() => {
+    window.location.reload();
+  }, []);
+
+  const handleAdjustLyricsSync = useCallback(
+    async (delta) => {
+      const trackId = activeTrackIdRef.current;
+      if (trackId == null) return;
+      const currentOffset = Number(activeLyricsDocument?.syncOffsetMs) || 0;
+      const nextOffset = clampSyncOffset(currentOffset + delta);
+      setLyricsSyncBusy(true);
+      try {
+        await invoke("save_lyrics_sync_offset", {
+          trackId,
+          offsetMs: nextOffset,
+        });
+        await loadLyricsForTrack(trackId, { clear: false });
+      } catch (err) {
+        showToast(errorMessage(err), "error");
+      } finally {
+        setLyricsSyncBusy(false);
+      }
+    },
+    [activeLyricsDocument, loadLyricsForTrack, showToast],
+  );
+
+  const handleResetLyricsSync = useCallback(async () => {
+    const trackId = activeTrackIdRef.current;
+    if (trackId == null) return;
+    setLyricsSyncBusy(true);
+    try {
+      await invoke("save_lyrics_sync_offset", { trackId, offsetMs: 0 });
+      await loadLyricsForTrack(trackId, { clear: false });
+    } catch (err) {
+      showToast(errorMessage(err), "error");
+    } finally {
+      setLyricsSyncBusy(false);
+    }
+  }, [loadLyricsForTrack, showToast]);
+
+  const handleImportLyrics = useCallback(async () => {
+    const trackId = activeTrackIdRef.current;
+    if (trackId == null) return;
+    try {
+      const picked = await invoke("pick_lyrics_file");
+      if (!picked) return;
+      await invoke("save_user_lyrics", {
+        trackId,
+        text: picked.text,
+        synchronized: Boolean(picked.synchronized),
+        sourceFileName: picked.fileName,
+      });
+      await invoke("save_lyrics_sync_offset", { trackId, offsetMs: 0 });
+      await loadLyricsForTrack(trackId, { clear: true });
+      showToast(`Imported ${picked.fileName} as local lyrics.`, "info");
+    } catch (err) {
+      showToast(errorMessage(err), "error");
+    }
+  }, [loadLyricsForTrack, showToast]);
+
+  const handleOpenLyricsEditor = useCallback(async () => {
+    const trackId = activeTrackIdRef.current;
+    if (trackId == null || !activeTrack) return;
+    try {
+      const record = await invoke("get_user_lyrics", { trackId });
+      if (activeTrackIdRef.current !== trackId) return;
+      if (record && typeof record.text === "string") {
+        setLyricsEditor({
+          trackId,
+          track: activeTrack,
+          initialText: record.text,
+          initialSynchronized: Boolean(record.synchronized),
+          sourceFileName: record.sourceFileName || null,
+          sourceLabel: record.sourceFileName
+            ? `Imported ${record.sourceFileName}`
+            : "Saved local lyrics",
+          createsManagedCopy: false,
+          resetOffsetOnSave: false,
+        });
+        return;
+      }
+      const document = activeLyricsDocument;
+      setLyricsEditor({
+        trackId,
+        track: activeTrack,
+        initialText: documentToEditableText(document),
+        initialSynchronized: Boolean(document?.synchronized),
+        sourceFileName: null,
+        sourceLabel:
+          document && hasLyrics(document)
+            ? lyricsSourceIndicator(document) || "Current local lyrics"
+            : "New local lyrics",
+        createsManagedCopy: Boolean(document && hasLyrics(document)),
+        resetOffsetOnSave: true,
+      });
+    } catch (err) {
+      showToast(errorMessage(err), "error");
+    }
+  }, [activeTrack, activeLyricsDocument, showToast]);
+
+  const handleCloseLyricsEditor = useCallback(() => {
+    setLyricsEditor(null);
+  }, []);
+
+  const handleSaveLyricsEditor = useCallback(
+    async ({ text, synchronized }) => {
+      const pending = lyricsEditor;
+      if (!pending) return;
+      await invoke("save_user_lyrics", {
+        trackId: pending.trackId,
+        text,
+        synchronized,
+        sourceFileName: pending.sourceFileName ?? null,
+      });
+      if (pending.resetOffsetOnSave) {
+        await invoke("save_lyrics_sync_offset", {
+          trackId: pending.trackId,
+          offsetMs: 0,
+        });
+      }
+      setLyricsEditor(null);
+      if (activeTrackIdRef.current === pending.trackId) {
+        await loadLyricsForTrack(pending.trackId, { clear: true });
+      }
+      showToast("Saved local lyrics for this track.", "info");
+    },
+    [lyricsEditor, loadLyricsForTrack, showToast],
+  );
+
+  const handleRequestRemoveLyrics = useCallback(() => {
+    const trackId = activeTrackIdRef.current;
+    if (trackId == null) return;
+    setLyricsRemoveTrack({
+      trackId,
+      title: activeTrack ? trackTitle(activeTrack) : "this track",
+    });
+  }, [activeTrack]);
+
+  const handleCloseRemoveLyrics = useCallback(() => {
+    setLyricsRemoveTrack(null);
+  }, []);
+
+  const handleConfirmRemoveLyrics = useCallback(async () => {
+    const pending = lyricsRemoveTrack;
+    if (!pending) return;
+    try {
+      await invoke("delete_user_lyrics", { trackId: pending.trackId });
+      await invoke("save_lyrics_sync_offset", {
+        trackId: pending.trackId,
+        offsetMs: 0,
+      });
+      setLyricsRemoveTrack(null);
+      if (activeTrackIdRef.current === pending.trackId) {
+        await loadLyricsForTrack(pending.trackId, { clear: true });
+      }
+      showToast("Removed imported lyrics.", "info");
+    } catch (err) {
+      showToast(errorMessage(err), "error");
+    }
+  }, [lyricsRemoveTrack, loadLyricsForTrack, showToast]);
 
   const handleClosePlaylistDialog = useCallback(() => {
     setPlaylistDialog(null);
@@ -769,6 +1230,221 @@ function App() {
     [addTrackToPlaylist, createPlaylist, playlistPickerTrack, showToast],
   );
 
+  keyboardRef.current = {
+    activeTrack,
+    canNext,
+    canPrevious,
+    detailsTrackId,
+    diagnosticsOpen,
+    dialogOpen,
+    handleCreatePlaylistRequest,
+    inDetailView,
+    isPlayerLoading,
+    keyboardTrackList,
+    libraryAction: library.action,
+    libraryTrackCount: library.tracks.length,
+    addFolders: library.addFolders,
+    nowPlayingMode,
+    playNextTrack,
+    playPreviousTrack,
+    playerState,
+    queueOpen,
+    searchQuery,
+    seek,
+    selectedTrackId,
+    setVolume,
+    toggleMute,
+    togglePlay,
+  };
+
+  useEffect(() => {
+    function handleKeyDown(event) {
+      const ctx = keyboardRef.current;
+      if (ctx.dialogOpen) return;
+      const command = resolveShortcutCommand(event, {
+        blockingDialogOpen: false,
+      });
+
+      if (command) {
+        switch (command.type) {
+          case "focus-search": {
+            if (ctx.libraryTrackCount === 0) return;
+            event.preventDefault();
+            const closingOverlay =
+              ctx.detailsTrackId != null ||
+              ctx.nowPlayingMode ||
+              ctx.diagnosticsOpen;
+            if (ctx.detailsTrackId != null) setDetailsTrackId(null);
+            if (ctx.nowPlayingMode) setNowPlayingMode(null);
+            if (ctx.diagnosticsOpen) setDiagnosticsOpen(false);
+            if (ctx.queueOpen) setQueueOpen(false);
+            if (ctx.inDetailView) {
+              pendingSearchFocusRef.current = true;
+              setSelectedAlbumId(null);
+              setSelectedArtistKey(null);
+              setSelectedPlaylistId(null);
+              setAlbumBackTarget(null);
+              setArtistBackTarget(null);
+            } else if (closingOverlay) {
+              window.requestAnimationFrame(() => {
+                searchInputRef.current?.focus();
+                searchInputRef.current?.select();
+              });
+            } else {
+              searchInputRef.current?.focus();
+              searchInputRef.current?.select();
+            }
+            return;
+          }
+          case "add-folder": {
+            if (ctx.libraryAction !== null) return;
+            event.preventDefault();
+            void ctx.addFolders();
+            return;
+          }
+          case "new-playlist": {
+            event.preventDefault();
+            ctx.handleCreatePlaylistRequest();
+            return;
+          }
+          case "quit": {
+            event.preventDefault();
+            void invoke("quit_application");
+            return;
+          }
+          case "toggle-mute": {
+            event.preventDefault();
+            ctx.toggleMute();
+            return;
+          }
+          case "previous-track": {
+            if (!ctx.canPrevious) return;
+            event.preventDefault();
+            void ctx.playPreviousTrack();
+            return;
+          }
+          case "next-track": {
+            if (!ctx.canNext) return;
+            event.preventDefault();
+            void ctx.playNextTrack();
+            return;
+          }
+          case "volume-up": {
+            event.preventDefault();
+            void ctx.setVolume(
+              clampVolumeStep(ctx.playerState.volume, VOLUME_STEP),
+            );
+            return;
+          }
+          case "volume-down": {
+            event.preventDefault();
+            void ctx.setVolume(
+              clampVolumeStep(ctx.playerState.volume, -VOLUME_STEP),
+            );
+            return;
+          }
+          case "toggle-play": {
+            event.preventDefault();
+            if (ctx.isPlayerLoading) return;
+            void ctx.togglePlay();
+            return;
+          }
+          case "seek-backward":
+          case "seek-forward": {
+            if (
+              ctx.isPlayerLoading ||
+              ctx.playerState.status === "stopped" ||
+              (!ctx.playerState.path && !ctx.activeTrack)
+            ) {
+              return;
+            }
+            event.preventDefault();
+            const delta =
+              command.type === "seek-backward" ? -SEEK_STEP_MS : SEEK_STEP_MS;
+            const target = clampSeekStep(
+              ctx.playerState.positionMs,
+              delta,
+              ctx.playerState.durationMs,
+            );
+            void ctx.seek(target);
+            return;
+          }
+          case "navigate-up":
+          case "navigate-down": {
+            const tracks = ctx.keyboardTrackList;
+            if (!tracks || tracks.length === 0) return;
+            event.preventDefault();
+            const currentId = ctx.selectedTrackId ?? ctx.activeTrack?.id ?? null;
+            const currentIndex = tracks.findIndex(
+              (track) => track.id === currentId,
+            );
+            const delta = command.type === "navigate-down" ? 1 : -1;
+            let nextIndex;
+            if (currentIndex < 0) {
+              nextIndex = delta > 0 ? 0 : tracks.length - 1;
+            } else {
+              nextIndex = Math.max(
+                0,
+                Math.min(tracks.length - 1, currentIndex + delta),
+              );
+            }
+            const nextTrack = tracks[nextIndex];
+            if (!nextTrack) return;
+            setSelectedTrackId(nextTrack.id ?? null);
+            window.requestAnimationFrame(() => {
+              const row = document.querySelector(
+                `[data-track-id="${nextTrack.id}"]`,
+              );
+              row?.scrollIntoView({ block: "nearest" });
+            });
+            return;
+          }
+          default:
+            break;
+        }
+      }
+
+      if (event.key !== "Escape") return;
+      if (ctx.detailsTrackId != null) return;
+      if (ctx.nowPlayingMode && ctx.queueOpen) {
+        event.preventDefault();
+        setQueueOpen(false);
+        return;
+      }
+      if (ctx.nowPlayingMode) {
+        event.preventDefault();
+        setNowPlayingMode(null);
+        return;
+      }
+      if (ctx.diagnosticsOpen) {
+        event.preventDefault();
+        setDiagnosticsOpen(false);
+        return;
+      }
+      if (ctx.queueOpen) {
+        event.preventDefault();
+        setQueueOpen(false);
+        return;
+      }
+      const input = searchInputRef.current;
+      const isSearchFocused = input && document.activeElement === input;
+      if (isSearchFocused) {
+        if (ctx.searchQuery) {
+          event.preventDefault();
+          setSearchQuery("");
+        } else {
+          input.blur();
+        }
+      } else if (ctx.searchQuery) {
+        event.preventDefault();
+        setSearchQuery("");
+      }
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
   let resultSummary = "";
   if (activeView === "songs") {
     resultSummary = isQueryOrFilterActive
@@ -891,6 +1567,7 @@ function App() {
             onOpenArtist={albumArtistOpenHandler}
             trackActions={trackActions}
             onSelectTrack={handleSelectAlbumTrack}
+            onAddToQueue={handleAddAlbumToQueue}
             onShowDetails={handleShowDetails}
           />
         </div>
@@ -910,6 +1587,7 @@ function App() {
             onOpenAlbum={artistAlbumOpenHandler}
             trackActions={trackActions}
             onSelectTrack={handleSelectArtistTrack}
+            onAddToQueue={handleAddArtistToQueue}
             onShowDetails={handleShowDetails}
           />
         </div>
@@ -1022,14 +1700,14 @@ function App() {
       onClose={handleCloseQueue}
       onPlayEntry={playQueueEntry}
       onRemoveEntry={removeFromQueue}
-      onClearQueue={clearQueue}
+      onClearQueue={handleRequestClearQueue}
       onReorder={reorderQueue}
       onMove={moveQueueEntry}
     />
   ) : null;
 
   return (
-    <div className="app">
+    <div className={`app density-${appSettings.trackDensity}`}>
       <Sidebar
         activeView={activeView}
         counts={navCounts}
@@ -1038,6 +1716,7 @@ function App() {
         onSelect={handleSelectNav}
         onSelectPlaylist={handleSelectPlaylist}
         onCreatePlaylist={handleCreatePlaylistRequest}
+        onOpenSettings={handleOpenSettings}
       />
       <main className="main">
         <div className="main-scroll">
@@ -1053,7 +1732,7 @@ function App() {
             error={library.error}
             onAddFolder={library.addFolders}
             onRescan={library.rescan}
-            onRemoveFolder={library.removeFolder}
+            onRemoveFolder={handleRequestRemoveFolder}
           />
           {showLibraryControls && (
             <LibraryControls
@@ -1098,6 +1777,8 @@ function App() {
         onToggleQueue={handleToggleQueue}
         onOpenNowPlaying={handleOpenNowPlaying}
         onOpenLyrics={handleOpenLyrics}
+        muted={playerState.volume === 0}
+        onToggleMute={toggleMute}
       />
       {nowPlayingMode && (
         <NowPlayingView
@@ -1129,11 +1810,83 @@ function App() {
           lyricsDocument={activeLyricsDocument}
           lyricsLoading={activeLyricsLoading}
           lyricsError={activeLyricsError}
+          lyricsAutoScroll={appSettings.lyricsAutoScroll}
+          lyricsShowSource={appSettings.lyricsShowSource}
+          lyricsFontSize={appSettings.lyricsFontSize}
+          lyricsSyncStepMs={appSettings.lyricsSyncStepMs}
+          lyricsSyncBusy={lyricsSyncBusy}
+          muted={playerState.volume === 0}
+          onToggleMute={toggleMute}
+          onImportLyrics={handleImportLyrics}
+          onEditLyrics={handleOpenLyricsEditor}
+          onRemoveLyrics={handleRequestRemoveLyrics}
+          onAdjustLyricsSync={handleAdjustLyricsSync}
+          onResetLyricsSync={handleResetLyricsSync}
           queuePanel={queuePanel}
         />
       )}
       {detailsTrack && (
-        <TrackDetails track={detailsTrack} onClose={handleCloseDetails} />
+        <TrackDetails
+          track={detailsTrack}
+          lyricsDocument={detailsLyricsForTrack?.document ?? null}
+          lyricsDiagnostics={detailsLyricsForTrack?.diagnostics ?? null}
+          lyricsLoading={Boolean(detailsLyricsForTrack?.loading)}
+          fileAvailable={
+            detailsAvailability.trackId === detailsTrackId
+              ? detailsAvailability.available
+              : null
+          }
+          fileChecking={
+            detailsAvailability.trackId === detailsTrackId &&
+            detailsAvailability.loading
+          }
+          onClose={handleCloseDetails}
+        />
+      )}
+      {settingsOpen && (
+        <SettingsPanel
+          settings={appSettings}
+          onSaveSetting={handleSaveSetting}
+          onOutputDeviceChange={handleOutputDeviceChange}
+          onNotify={showToast}
+          onClose={handleCloseSettings}
+          activeTrack={activeTrack}
+          lyricsDocument={activeLyricsDocument}
+          lyricsSyncStepMs={appSettings.lyricsSyncStepMs}
+          onAdjustLyricsSync={handleAdjustLyricsSync}
+          onResetLyricsSync={handleResetLyricsSync}
+          libraryFolders={library.folders}
+          libraryAction={library.action}
+          libraryProgress={library.progress}
+          libraryError={library.error}
+          onRemoveFolder={handleRequestRemoveFolder}
+          onAddFolders={library.addFolders}
+          onRescan={library.rescan}
+          onCreateBackup={handleCreateBackup}
+          onChooseRestore={handleChooseRestoreBackup}
+          nestedDialogOpen={removeFolderTarget != null}
+        />
+      )}
+      {lyricsEditor && (
+        <LyricsEditor
+          track={lyricsEditor.track}
+          initialText={lyricsEditor.initialText}
+          initialSynchronized={lyricsEditor.initialSynchronized}
+          sourceLabel={lyricsEditor.sourceLabel}
+          createsManagedCopy={lyricsEditor.createsManagedCopy}
+          onSave={handleSaveLyricsEditor}
+          onClose={handleCloseLyricsEditor}
+        />
+      )}
+      {lyricsRemoveTrack != null && (
+        <ConfirmDialog
+          title="Remove imported lyrics?"
+          message={`This removes the saved local lyrics for "${lyricsRemoveTrack.title}" and resets its lyric timing adjustment. The audio file, embedded tags, and sidecar files are not affected.`}
+          confirmLabel="Remove imported lyrics"
+          danger
+          onConfirm={handleConfirmRemoveLyrics}
+          onClose={handleCloseRemoveLyrics}
+        />
       )}
       {diagnosticsOpen && (
         <DiagnosticsPanel
@@ -1179,6 +1932,50 @@ function App() {
           onAddToPlaylist={handlePickerAddToPlaylist}
           onCreateAndAdd={handlePickerCreateAndAdd}
           onClose={handleClosePlaylistPicker}
+        />
+      )}
+      {clearQueueConfirmOpen && (
+        <ConfirmDialog
+          title="Clear play queue?"
+          message={`This removes all ${pluralize(
+            queueCount,
+            "entry",
+            "entries",
+          )} from the play queue. The currently playing track continues until it ends or you stop it. Playlists and music files are not affected.`}
+          confirmLabel="Clear queue"
+          danger
+          onConfirm={handleConfirmClearQueue}
+          onClose={() => setClearQueueConfirmOpen(false)}
+        />
+      )}
+      {removeFolderTarget && (
+        <ConfirmDialog
+          title="Remove music folder?"
+          message={`Remove "${removeFolderTarget.path}" from the library index? Music files on disk are not deleted. Tracks shared with another selected folder remain in the library. Re-add the folder later to restore its entries.`}
+          confirmLabel="Remove folder"
+          danger
+          onConfirm={handleConfirmRemoveFolder}
+          onClose={() => setRemoveFolderTarget(null)}
+        />
+      )}
+      {restoreBackupInfo && (
+        <ConfirmDialog
+          title="Restore application backup?"
+          message={`Restore "${restoreBackupInfo.fileName}"? This will replace the current library database and application-managed artwork. A safety backup of the current data will be created first. Music files are never modified or deleted. The application will reload after restoring.`}
+          confirmLabel="Restore backup"
+          danger
+          onConfirm={handleConfirmRestoreBackup}
+          onClose={() => setRestoreBackupInfo(null)}
+        />
+      )}
+      {restoreComplete && (
+        <ConfirmDialog
+          title="Backup restored"
+          message={`Application data was restored from "${restoreComplete.restoredFileName}". A safety backup of your previous data was saved at:\n${restoreComplete.safetyBackupPath}\n\nReload the application to use the restored library.`}
+          confirmLabel="Reload application"
+          hideCancel
+          onConfirm={reloadAfterRestore}
+          onClose={reloadAfterRestore}
         />
       )}
       <Toast toast={toast.toast} onDismiss={dismissToast} />

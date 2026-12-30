@@ -13,6 +13,7 @@ function AlbumDetails({
   onOpenArtist,
   trackActions = null,
   onSelectTrack,
+  onAddToQueue = null,
   onShowDetails,
 }) {
   if (!album) return null;
@@ -65,9 +66,20 @@ function AlbumDetails({
                 type="button"
                 className="library-button library-button-primary"
                 onClick={() => onSelectTrack(album.tracks[0])}
+                title="Play this album from the first track"
               >
-                Play
+                Play album
               </button>
+              {onAddToQueue && (
+                <button
+                  type="button"
+                  className="library-button"
+                  onClick={onAddToQueue}
+                  title="Add every track in this album to the play queue"
+                >
+                  Add album to queue
+                </button>
+              )}
             </div>
           )}
         </div>
