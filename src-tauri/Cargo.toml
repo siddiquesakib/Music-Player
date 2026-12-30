@@ -1,8 +1,8 @@
 [package]
 name = "my-music-player"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Local lossless FLAC and WAV music player"
+authors = ["My Music Player Contributors"]
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -28,4 +28,7 @@ symphonia = { version = "0.6.1", default-features = false, features = ["flac", "
 cpal = "0.18.2"
 rtrb = "0.4.1"
 sha2 = "0.10"
+
+[profile.release]
+strip = true
 
