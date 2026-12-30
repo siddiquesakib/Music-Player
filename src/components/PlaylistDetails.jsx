@@ -10,16 +10,23 @@ function PlaylistDetails({
   isPlaying,
   selectedTrackId,
   trackActions,
+  selectionEnabled = false,
+  selectedTrackIdSet = null,
+  allSelected = false,
+  someSelected = false,
   onPlay,
   onAddToQueue,
   onRename,
   onDelete,
   onSelectTrack,
+  onToggleTrackSelection,
+  onToggleSelectAll,
   onShowDetails,
 }) {
   if (!playlist) return null;
 
   const hasTracks = tracks.length > 0;
+  const offlineCount = tracks.filter((track) => track.offline).length;
   const countLabel = `${tracks.length} ${
     tracks.length === 1 ? "track" : "tracks"
   }`;
@@ -42,6 +49,9 @@ function PlaylistDetails({
           <h2 className="detail-title">{playlist.name}</h2>
           <div className="detail-meta">
             <span>{countLabel}</span>
+            {offlineCount > 0 && (
+              <span> · {offlineCount} offline</span>
+            )}
             {totalDuration && <span> · {totalDuration}</span>}
           </div>
           <div className="detail-actions playlist-detail-actions">
@@ -75,6 +85,14 @@ function PlaylistDetails({
         </div>
       </header>
 
+      {offlineCount > 0 && (
+        <p className="playlist-offline-notice" role="status">
+          {offlineCount} {offlineCount === 1 ? "track is" : "tracks are"}{" "}
+          offline because the music folder is not currently selected. Playlist
+          order, imported lyrics, and queue entries are preserved; add and
+          rescan the folder to restore them automatically.
+        </p>
+      )}
       {hasTracks ? (
         <TrackList
           tracks={tracks}
@@ -82,8 +100,14 @@ function PlaylistDetails({
           isPlaying={isPlaying}
           selectedTrackId={selectedTrackId}
           showArtwork
+          selectionEnabled={selectionEnabled}
+          selectedTrackIdSet={selectedTrackIdSet}
+          allSelected={allSelected}
+          someSelected={someSelected}
           trackActions={trackActions}
           onSelect={onSelectTrack}
+          onToggleSelect={onToggleTrackSelection}
+          onToggleSelectAll={onToggleSelectAll}
           onShowDetails={onShowDetails}
         />
       ) : (

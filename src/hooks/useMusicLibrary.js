@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createListenerGroup } from "../listenerRegistry";
+import { normalizeScanReport } from "../scanDiagnostics";
 
 const EVENT_SCAN_PROGRESS = "library://scan-progress";
 
@@ -25,15 +26,6 @@ function normalizeProgress(payload) {
   };
 }
 
-function normalizeReport(result) {
-  return {
-    foldersScanned: Number(result.foldersScanned) || 0,
-    filesSeen: Number(result.filesSeen) || 0,
-    tracksIndexed: Number(result.tracksIndexed) || 0,
-    skippedCount: Number(result.skippedCount) || 0,
-    skippedFiles: Array.isArray(result.skippedFiles) ? result.skippedFiles : [],
-  };
-}
 
 /**
  * Connects React to the persistent Rust music library: selected folders,
@@ -42,6 +34,7 @@ function normalizeReport(result) {
 export function useMusicLibrary() {
   const [folders, setFolders] = useState([]);
   const [tracks, setTracks] = useState([]);
+  const [offlineTracks, setOfflineTracks] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [action, setAction] = useState(null);
@@ -55,13 +48,15 @@ export function useMusicLibrary() {
 
   async function refresh() {
     const seq = ++refreshSeqRef.current;
-    const [folderList, trackList] = await Promise.all([
+    const [folderList, trackList, offlineList] = await Promise.all([
       invoke("get_music_folders"),
       invoke("get_library_tracks"),
+      invoke("get_offline_tracks"),
     ]);
     if (!mountedRef.current || seq !== refreshSeqRef.current) return;
     setFolders(Array.isArray(folderList) ? folderList : []);
     setTracks(Array.isArray(trackList) ? trackList : []);
+    setOfflineTracks(Array.isArray(offlineList) ? offlineList : []);
     setLoaded(true);
   }
 
@@ -123,7 +118,7 @@ export function useMusicLibrary() {
     try {
       const result = await invoke("scan_music_library");
       if (mountedRef.current && result && typeof result === "object") {
-        setReport(normalizeReport(result));
+        setReport(normalizeScanReport(result));
       }
       await refresh();
     } catch (err) {
@@ -199,6 +194,7 @@ export function useMusicLibrary() {
   return {
     folders,
     tracks,
+    offlineTracks,
     isLoading,
     loaded,
     action,

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import Sidebar from "./components/Sidebar";
 import TopBar from "./components/TopBar";
 import TrackList from "./components/TrackList";
+import TrackSelectionBar from "./components/TrackSelectionBar";
 import TrackDetails from "./components/TrackDetails";
 import PlayerBar from "./components/PlayerBar";
 import LibraryToolbar from "./components/LibraryToolbar";
@@ -45,6 +46,13 @@ import {
   toggleMuteVolume,
 } from "./keyboardShortcuts";
 import { normalizePlayerViewMode } from "./playbackUiUtils";
+import {
+  pruneSelectedIds,
+  removeIdsFromSelection,
+  selectAllTrackIds,
+  toggleAllTrackSelection,
+  toggleSelectedId,
+} from "./selectionUtils";
 import { usePlaybackController } from "./hooks/usePlaybackController";
 import { useMusicLibrary } from "./hooks/useMusicLibrary";
 import { usePlaylists } from "./hooks/usePlaylists";
@@ -93,11 +101,12 @@ function App() {
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [sort, setSort] = useState(DEFAULT_SORT);
   const [selectedTrackId, setSelectedTrackId] = useState(null);
+  const [selectedTrackIds, setSelectedTrackIds] = useState([]);
   const [detailsTrackId, setDetailsTrackId] = useState(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [playlistDialog, setPlaylistDialog] = useState(null);
   const [deletePlaylistId, setDeletePlaylistId] = useState(null);
-  const [playlistPickerTrack, setPlaylistPickerTrack] = useState(null);
+  const [playlistPickerTracks, setPlaylistPickerTracks] = useState(null);
   const [nowPlayingMode, setNowPlayingMode] = useState(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -140,8 +149,21 @@ function App() {
   const showToast = toast.show;
   const dismissToast = toast.dismiss;
   const library = useMusicLibrary();
+  // Active tracks drive library browsing; offline tracks (preserved after a
+  // folder is removed) remain available to playlists, queue restoration, track
+  // details, and lyrics. Both sets share stable SQLite track IDs.
+  const allTracks = useMemo(() => {
+    const seen = new Set();
+    const combined = [];
+    for (const track of [...library.tracks, ...library.offlineTracks]) {
+      if (track?.id == null || seen.has(track.id)) continue;
+      seen.add(track.id);
+      combined.push(track);
+    }
+    return combined;
+  }, [library.tracks, library.offlineTracks]);
   const player = usePlaybackController({
-    libraryTracks: library.tracks,
+    libraryTracks: allTracks,
     libraryReady: library.loaded && !library.isLoading,
     notify: showToast,
   });
@@ -187,10 +209,10 @@ function App() {
     createPlaylist,
     renamePlaylist,
     deletePlaylist,
-    addTrackToPlaylist,
+    addTracksToPlaylists,
     removeTrackFromPlaylist,
   } = usePlaylists({
-    libraryTracks: library.tracks,
+    libraryTracks: allTracks,
     libraryReady: library.loaded && !library.isLoading,
     activePlaylistId: selectedPlaylistId,
     notify: showToast,
@@ -200,12 +222,12 @@ function App() {
   const isScanning = library.action === "scanning";
 
   const trackById = useMemo(
-    () => new Map(library.tracks.map((track) => [track.id, track])),
-    [library.tracks],
+    () => new Map(allTracks.map((track) => [track.id, track])),
+    [allTracks],
   );
   const trackByPath = useMemo(
-    () => new Map(library.tracks.map((track) => [track.path, track])),
-    [library.tracks],
+    () => new Map(allTracks.map((track) => [track.path, track])),
+    [allTracks],
   );
   const indexedTracks = useMemo(
     () => indexTracks(library.tracks),
@@ -277,6 +299,42 @@ function App() {
     [activePlaylistTrackIds, trackById],
   );
 
+  const selectableTracks = useMemo(() => {
+    if (inPlaylistDetail) return playlistTracks;
+    if (inAlbumDetail) return selectedAlbum?.tracks ?? [];
+    if (inArtistDetail) return selectedArtist?.tracks ?? [];
+    if (activeView === "songs") return sortedTracks;
+    return [];
+  }, [
+    activeView,
+    inAlbumDetail,
+    inArtistDetail,
+    inPlaylistDetail,
+    playlistTracks,
+    selectedAlbum,
+    selectedArtist,
+    sortedTracks,
+  ]);
+  const selectedTrackIdSet = useMemo(
+    () => new Set(selectedTrackIds),
+    [selectedTrackIds],
+  );
+  const selectedTracks = useMemo(
+    () => selectableTracks.filter((track) => selectedTrackIdSet.has(track.id)),
+    [selectableTracks, selectedTrackIdSet],
+  );
+  const selectionAllSelected =
+    selectableTracks.length > 0 &&
+    selectedTracks.length === selectableTracks.length;
+  const selectionSomeSelected =
+    selectedTracks.length > 0 && !selectionAllSelected;
+
+  useEffect(() => {
+    setSelectedTrackIds((previous) =>
+      pruneSelectedIds(previous, selectableTracks),
+    );
+  }, [selectableTracks]);
+
   const queueItems = useMemo(
     () =>
       activeQueueEntries.map((entry) => ({
@@ -297,7 +355,7 @@ function App() {
   const detailsTrack =
     detailsTrackId == null
       ? null
-      : library.tracks.find((track) => track.id === detailsTrackId) ?? null;
+      : allTracks.find((track) => track.id === detailsTrackId) ?? null;
   const detailsLyricsForTrack =
     detailsTrack == null
       ? null
@@ -327,7 +385,7 @@ function App() {
   const dialogOpen =
     playlistDialog != null ||
     deletePlaylistId != null ||
-    playlistPickerTrack != null ||
+    playlistPickerTracks != null ||
     settingsOpen ||
     lyricsEditor != null ||
     lyricsRemoveTrack != null ||
@@ -445,6 +503,19 @@ function App() {
       cancelled = true;
     };
   }, [showToast]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const scale = (Number(appSettings.uiScale) || 100) / 100;
+    invoke("apply_ui_scale", { scale }).catch((err) => {
+      if (!cancelled) {
+        showToast(`Could not apply interface scale: ${errorMessage(err)}`, "error");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [appSettings.uiScale, showToast]);
 
   useEffect(() => {
     if (detailsTrackId == null) {
@@ -680,6 +751,31 @@ function App() {
     }
   }, []);
 
+  const handleToggleTrackSelection = useCallback((track) => {
+    const id = typeof track === "object" ? track?.id : track;
+    if (id == null) return;
+    setSelectedTrackIds((previous) => toggleSelectedId(previous, id));
+  }, []);
+
+  const handleSelectAllTracks = useCallback(() => {
+    setSelectedTrackIds(selectAllTrackIds(selectableTracks));
+  }, [selectableTracks]);
+
+  const handleClearTrackSelection = useCallback(() => {
+    setSelectedTrackIds([]);
+  }, []);
+
+  const handleToggleSelectAllTracks = useCallback(() => {
+    setSelectedTrackIds((previous) =>
+      toggleAllTrackSelection(previous, selectableTracks),
+    );
+  }, [selectableTracks]);
+
+  const handleAddSelectedToPlaylist = useCallback(() => {
+    if (selectedTracks.length === 0) return;
+    setPlaylistPickerTracks(selectedTracks);
+  }, [selectedTracks]);
+
   const handleCloseDetails = useCallback(() => {
     setDetailsTrackId(null);
   }, []);
@@ -794,7 +890,7 @@ function App() {
     setRemoveFolderTarget(null);
     if (removed !== false) {
       showToast(
-        "Folder removed from the library index. Music files were not deleted.",
+        "Folder removed from the library index. Music files were not deleted; playlists, queue entries, and local lyrics were preserved as offline records.",
         "info",
       );
     }
@@ -1001,7 +1097,7 @@ function App() {
   }, []);
 
   const handleClosePlaylistPicker = useCallback(() => {
-    setPlaylistPickerTrack(null);
+    setPlaylistPickerTracks(null);
   }, []);
 
   const handleFilterChange = useCallback((key, value) => {
@@ -1099,7 +1195,7 @@ function App() {
         if (track) addToQueue(track);
       },
       onAddToPlaylist: (track) => {
-        if (track) setPlaylistPickerTrack(track);
+        if (track) setPlaylistPickerTracks([track]);
       },
     }),
     [addToQueue, playNext, playNow],
@@ -1203,31 +1299,85 @@ function App() {
     [handleRemoveFromPlaylist, trackActions],
   );
 
-  const handlePickerAddToPlaylist = useCallback(
-    async (playlist) => {
-      const track = playlistPickerTrack;
-      if (!track || !playlist) return;
-      await addTrackToPlaylist(playlist.id, track.id);
-      showToast(
-        `Added "${trackTitle(track)}" to "${playlist.name}".`,
-        "info",
+  const clearAddedSelection = useCallback((tracks) => {
+    const addedIds = tracks.map((track) => track.id);
+    setSelectedTrackIds((previous) =>
+      removeIdsFromSelection(previous, addedIds),
+    );
+  }, []);
+
+  const handlePickerAddToPlaylists = useCallback(
+    async (playlistIds) => {
+      const tracks = playlistPickerTracks;
+      if (!Array.isArray(tracks) || tracks.length === 0) return null;
+      if (!Array.isArray(playlistIds) || playlistIds.length === 0) return null;
+      const result = await addTracksToPlaylists(
+        playlistIds,
+        tracks.map((track) => track.id),
       );
+      const trackCountLabel = pluralize(
+        tracks.length,
+        "track",
+        "tracks",
+      );
+      if (result.addedEntries === 0) {
+        showToast(
+          `No changes: the selected ${trackCountLabel} were already in ${
+            result.playlists.length === 1
+              ? `"${result.playlists[0].name}"`
+              : "the selected playlists"
+          }.`,
+          "info",
+        );
+      } else {
+        const names = result.playlists
+          .map((playlist) => `"${playlist.name}"`)
+          .join(", ");
+        const addedLabel = pluralize(
+          result.addedEntries,
+          "playlist entry",
+          "playlist entries",
+        );
+        const skipped =
+          result.skippedExisting > 0
+            ? ` ${pluralize(
+                result.skippedExisting,
+                "existing membership",
+                "existing memberships",
+              )} skipped.`
+            : "";
+        showToast(
+          `Added ${addedLabel} from ${trackCountLabel} to ${names}.${skipped}`,
+          "info",
+        );
+      }
+      clearAddedSelection(tracks);
+      return result;
     },
-    [addTrackToPlaylist, playlistPickerTrack, showToast],
+    [addTracksToPlaylists, clearAddedSelection, playlistPickerTracks, showToast],
   );
 
   const handlePickerCreateAndAdd = useCallback(
     async (name) => {
-      const track = playlistPickerTrack;
-      if (!track) return;
+      const tracks = playlistPickerTracks;
+      if (!Array.isArray(tracks) || tracks.length === 0) return;
       const created = await createPlaylist(name);
-      await addTrackToPlaylist(created.id, track.id);
+      const result = await addTracksToPlaylists(
+        [created.id],
+        tracks.map((track) => track.id),
+      );
       showToast(
-        `Created "${created.name}" and added "${trackTitle(track)}".`,
+        `Created "${created.name}" and added ${pluralize(
+          result.addedEntries,
+          "track",
+          "tracks",
+        )}.`,
         "info",
       );
+      clearAddedSelection(tracks);
+      return result;
     },
-    [addTrackToPlaylist, createPlaylist, playlistPickerTrack, showToast],
+    [addTracksToPlaylists, clearAddedSelection, createPlaylist, playlistPickerTracks, showToast],
   );
 
   keyboardRef.current = {
@@ -1468,6 +1618,26 @@ function App() {
         ? selectedPlaylist.name
         : VIEW_TITLES[activeView];
 
+  const selectionBar =
+    selectableTracks.length > 0 ? (
+      <TrackSelectionBar
+        totalCount={selectableTracks.length}
+        selectedCount={selectedTracks.length}
+        allSelected={selectionAllSelected}
+        onSelectAll={handleSelectAllTracks}
+        onClearSelection={handleClearTrackSelection}
+        onAddToPlaylist={handleAddSelectedToPlaylist}
+      />
+    ) : null;
+  const trackSelectionProps = {
+    selectionEnabled: selectableTracks.length > 0,
+    selectedTrackIdSet,
+    allSelected: selectionAllSelected,
+    someSelected: selectionSomeSelected,
+    onToggleTrackSelection: handleToggleTrackSelection,
+    onToggleSelectAll: handleToggleSelectAllTracks,
+  };
+
   const albumBackLabel =
     albumBackTarget?.view === "artists" &&
     albumBackTarget.artistKey &&
@@ -1548,6 +1718,7 @@ function App() {
             onRename={handleRenamePlaylist}
             onDelete={handleDeletePlaylistRequest}
             onSelectTrack={handleSelectPlaylistTrack}
+            {...trackSelectionProps}
             onShowDetails={handleShowDetails}
           />
         </div>
@@ -1567,6 +1738,7 @@ function App() {
             onOpenArtist={albumArtistOpenHandler}
             trackActions={trackActions}
             onSelectTrack={handleSelectAlbumTrack}
+            {...trackSelectionProps}
             onAddToQueue={handleAddAlbumToQueue}
             onShowDetails={handleShowDetails}
           />
@@ -1587,6 +1759,7 @@ function App() {
             onOpenAlbum={artistAlbumOpenHandler}
             trackActions={trackActions}
             onSelectTrack={handleSelectArtistTrack}
+            {...trackSelectionProps}
             onAddToQueue={handleAddArtistToQueue}
             onShowDetails={handleShowDetails}
           />
@@ -1674,6 +1847,7 @@ function App() {
             activeTrackPath={playerState.path}
             isPlaying={isPlaying}
             selectedTrackId={selectedTrackId}
+            {...trackSelectionProps}
             sort={sort}
             onSortChange={setSort}
             trackActions={trackActions}
@@ -1719,7 +1893,9 @@ function App() {
         onOpenSettings={handleOpenSettings}
       />
       <main className="main">
-        <div className="main-scroll">
+        <div
+          className={`main-scroll${showLibraryControls ? " with-library-controls" : ""}`}
+        >
           <TopBar
             title={pageTitle}
             onOpenDiagnostics={handleOpenDiagnostics}
@@ -1747,7 +1923,11 @@ function App() {
               onSortChange={setSort}
               showSort={activeView === "songs"}
               resultSummary={resultSummary}
+              selectionBar={selectionBar}
             />
+          )}
+          {!showLibraryControls && inDetailView && selectionBar && (
+            <div className="selection-bar-standalone">{selectionBar}</div>
           )}
           {renderContent()}
         </div>
@@ -1925,11 +2105,11 @@ function App() {
           onClose={handleCloseDeleteDialog}
         />
       )}
-      {playlistPickerTrack && (
+      {playlistPickerTracks && (
         <PlaylistPickerDialog
-          track={playlistPickerTrack}
+          tracks={playlistPickerTracks}
           playlists={playlists}
-          onAddToPlaylist={handlePickerAddToPlaylist}
+          onAddToPlaylists={handlePickerAddToPlaylists}
           onCreateAndAdd={handlePickerCreateAndAdd}
           onClose={handleClosePlaylistPicker}
         />
@@ -1951,7 +2131,7 @@ function App() {
       {removeFolderTarget && (
         <ConfirmDialog
           title="Remove music folder?"
-          message={`Remove "${removeFolderTarget.path}" from the library index? Music files on disk are not deleted. Tracks shared with another selected folder remain in the library. Re-add the folder later to restore its entries.`}
+          message={`Remove "${removeFolderTarget.path}" from the library index? Music files on disk are not deleted. Tracks shared with another selected folder remain active. Other tracks become offline, but their playlist membership, ordering, queue entries, imported lyrics, and lyric timing adjustments are preserved. Re-add and rescan this folder to restore them automatically.`}
           confirmLabel="Remove folder"
           danger
           onConfirm={handleConfirmRemoveFolder}

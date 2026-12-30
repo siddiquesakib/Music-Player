@@ -156,7 +156,15 @@ function QueuePanel({
                     type="button"
                     className="queue-item-main"
                     onClick={() => onPlayEntry?.(entry.entryId)}
-                    title={track ? `Play ${trackTitle(track)}` : "Unavailable track"}
+                    title={
+                      track
+                        ? `Play ${trackTitle(track)}${
+                            track.offline
+                              ? " (offline — folder not currently selected)"
+                              : ""
+                          }`
+                        : "Unavailable track"
+                    }
                   >
                     <AlbumArtwork
                       path={track?.artworkPath}
@@ -173,7 +181,7 @@ function QueuePanel({
                         {track
                           ? `${trackArtist(track)}${
                               track.album ? ` · ${trackAlbum(track)}` : ""
-                            }`
+                            }${track.offline ? " · Offline" : ""}`
                           : "No longer in the library"}
                       </span>
                     </span>

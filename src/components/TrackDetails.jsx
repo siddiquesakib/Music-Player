@@ -113,6 +113,9 @@ function TrackDetails({
       : fileAvailable === false
         ? "Missing or unreadable"
         : "—";
+  const libraryStatus = track.offline
+    ? "Offline — folder not currently selected"
+    : "Active library track";
   const fields = [
     ["Title", title],
     ["Artist", artist],
@@ -131,6 +134,7 @@ function TrackDetails({
     ["Channels", formatChannels(track.channels)],
     ["Duration", formatDuration(track.durationMs)],
     ["File Size", formatFileSize(track.sizeBytes)],
+    ["Library Status", libraryStatus],
     ["File Availability", fileAvailability],
     ["Artwork", track.artworkPath ? "Available (embedded)" : "Not available"],
     ["Embedded Lyrics", embeddedLyrics],

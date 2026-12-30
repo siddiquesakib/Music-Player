@@ -15,13 +15,19 @@ function TrackRow({
   isSelected = false,
   showTrackNumber = false,
   showArtwork = true,
+  selectionEnabled = false,
+  isChecked = false,
   actions = null,
   onSelect,
+  onToggleSelect,
   onShowDetails,
 }) {
   const title = trackTitle(track);
   const rowClasses = [
     "track-row",
+    track.offline ? "track-row-offline" : "",
+    selectionEnabled ? "track-row-selectable" : "",
+    isChecked ? "track-row-checked" : "",
     showTrackNumber ? "track-row-numbered" : "",
     isActive ? "active" : "",
     isSelected ? "selected" : "",
@@ -31,11 +37,28 @@ function TrackRow({
 
   return (
     <div className={rowClasses} data-track-id={track.id}>
+      {selectionEnabled && (
+        <span className="track-select-control">
+          <input
+            type="checkbox"
+            className="track-select-checkbox"
+            checked={isChecked}
+            onChange={() => onToggleSelect?.(track)}
+            onClick={(event) => event.stopPropagation()}
+            aria-label={isChecked ? `Deselect ${title}` : `Select ${title}`}
+            title={isChecked ? `Deselect ${title}` : `Select ${title}`}
+          />
+        </span>
+      )}
       <button
         type="button"
         className={`track-row-main${showTrackNumber ? " track-row-main-numbered" : ""}`}
         onClick={() => onSelect?.(track)}
-        title={track.path}
+        title={
+          track.offline
+            ? `${track.path} — offline (folder not currently selected)`
+            : track.path
+        }
         aria-current={isActive ? "true" : undefined}
       >
         {showTrackNumber && (
@@ -64,6 +87,14 @@ function TrackRow({
             </span>
           )}
           <span className="track-title-text">{title}</span>
+          {track.offline && (
+            <span
+              className="track-offline-badge"
+              title="Folder is not currently selected; playlist and lyric data are preserved"
+            >
+              Offline
+            </span>
+          )}
         </span>
         <span className="track-artist">{trackArtist(track)}</span>
         <span className="track-album">{trackAlbum(track)}</span>

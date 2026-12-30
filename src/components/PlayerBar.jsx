@@ -126,7 +126,11 @@ export default function PlayerBar({
                 {title}
               </span>
               <span className="player-track-artist">
-                {activeTrack ? `${trackArtist(activeTrack)} · ` : ""}
+                {activeTrack
+                  ? `${trackArtist(activeTrack)}${
+                      activeTrack.offline ? " · Offline" : ""
+                    } · `
+                  : ""}
                 {describeTrack(playerState, isLoading)}
               </span>
               <PlayerError

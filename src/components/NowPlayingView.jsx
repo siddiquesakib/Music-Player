@@ -111,7 +111,9 @@ export default function NowPlayingView({
       ? Math.min(100, Math.max(0, (progressValue / durationMs) * 100))
       : 0;
   const title = activeTrack ? trackTitle(activeTrack) : "";
-  const artist = activeTrack ? trackArtist(activeTrack) : "";
+  const artist = activeTrack
+    ? `${trackArtist(activeTrack)}${activeTrack.offline ? " · Offline" : ""}`
+    : "";
   const album = activeTrack ? trackAlbum(activeTrack) : "";
   const formatParts = [];
   if (activeTrack?.sampleRate) {
