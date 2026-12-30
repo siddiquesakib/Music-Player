@@ -1,4 +1,9 @@
 import { memo } from "react";
+import {
+  scanCategoryLabel,
+  scanIssueDisplayPath,
+  summarizeScanReport,
+} from "../scanDiagnostics";
 
 function LibraryToolbar({
   folders,
@@ -13,6 +18,27 @@ function LibraryToolbar({
   const busy = action !== null;
   const isScanning = action === "scanning";
   const hasFolders = folders.length > 0;
+  const scanSummary = summarizeScanReport(report);
+  const excludedIssues = scanSummary
+    ? [...scanSummary.skippedFiles, ...scanSummary.metadataIssues]
+    : [];
+  const diagnosticRows = scanSummary
+    ? [
+        ["Total files seen", scanSummary.filesSeen],
+        ["Total audio files discovered", scanSummary.totalAudioFiles],
+        ["Supported FLAC/WAV discovered", scanSummary.supportedAudioFiles],
+        ["Active library tracks", scanSummary.activeTracks],
+        ["Offline preserved tracks", scanSummary.offlineTracks],
+        ["New tracks imported", scanSummary.newTracks],
+        ["Already-known tracks", scanSummary.existingTracks],
+        ["Unsupported audio files", scanSummary.unsupportedAudioFiles],
+        ["Other excluded files/entries", scanSummary.otherExcludedFiles],
+        ["Access errors", scanSummary.accessErrors],
+        ["Decoding errors", scanSummary.decodingErrors],
+        ["Metadata fallback imports", scanSummary.metadataFallbackTracks],
+        ["Database errors", scanSummary.databaseErrors],
+      ]
+    : [];
   const addLabel =
     action === "picking" || action === "adding" ? "Adding…" : "Add Folder";
 
@@ -105,35 +131,60 @@ function LibraryToolbar({
         </div>
       )}
 
-      {!isScanning && report && (
+      {!isScanning && scanSummary && (
         <div className="library-report" role="status">
-          Last scan: {report.tracksIndexed}{" "}
-          {report.tracksIndexed === 1 ? "track" : "tracks"} from{" "}
-          {report.filesSeen} {report.filesSeen === 1 ? "file" : "files"} in{" "}
-          {report.foldersScanned}{" "}
-          {report.foldersScanned === 1 ? "folder" : "folders"}
-          {report.skippedCount > 0 && ` · ${report.skippedCount} skipped`}
-          {report.skippedFiles.length > 0 && (
-            <details className="library-skipped">
-              <summary>
-                Show skipped files ({report.skippedFiles.length}
-                {report.skippedCount > report.skippedFiles.length
-                  ? ` of ${report.skippedCount}`
-                  : ""}
-                )
-              </summary>
-              <ul>
-                {report.skippedFiles.map((issue, index) => (
-                  <li key={`${issue.path}-${index}`}>
-                    <span className="skipped-path" title={issue.path}>
-                      {issue.path}
+          <div className="library-report-headline">
+            Last scan: {scanSummary.activeTracks}{" "}
+            {scanSummary.activeTracks === 1 ? "active track" : "active tracks"}{" "}
+            · {scanSummary.totalAudioFiles} audio discovered ·{" "}
+            {scanSummary.supportedAudioFiles} supported FLAC/WAV ·{" "}
+            {scanSummary.unsupportedAudioFiles} unsupported audio ·{" "}
+            {scanSummary.otherExcludedFiles} other excluded
+          </div>
+          <div
+            className={`scan-match-status${scanSummary.activeMatchesSupported ? " matches" : " differs"}`}
+          >
+            {scanSummary.activeMatchesSupported
+              ? "Active library tracks match the supported FLAC/WAV files discovered."
+              : `Active tracks (${scanSummary.activeTracks}) vs supported files discovered (${scanSummary.supportedAudioFiles}) — difference ${scanSummary.difference}${
+                  scanSummary.differenceExplanation
+                    ? `: ${scanSummary.differenceExplanation}`
+                    : ""
+                }.`}
+          </div>
+          <details className="library-skipped library-diagnostics-details">
+            <summary>
+              Show scan diagnostics
+              {excludedIssues.length > 0
+                ? ` and ${excludedIssues.length} excluded/issue ${
+                    excludedIssues.length === 1 ? "entry" : "entries"
+                  }`
+                : ""}
+            </summary>
+            <dl className="scan-diagnostics-grid" aria-label="Scan diagnostics">
+              {diagnosticRows.map(([label, value]) => (
+                <div key={label} className="scan-diagnostic-item">
+                  <dt>{label}</dt>
+                  <dd>{value}</dd>
+                </div>
+              ))}
+            </dl>
+            {excludedIssues.length > 0 && (
+              <ul className="scan-issue-list">
+                {excludedIssues.map((issue, index) => (
+                  <li key={`${issue.category}-${issue.relativePath}-${index}`}>
+                    <span className="skipped-path" title={issue.relativePath}>
+                      {scanIssueDisplayPath(issue)}
+                    </span>
+                    <span className="skipped-category">
+                      [{scanCategoryLabel(issue.category)}]
                     </span>
                     <span className="skipped-reason"> — {issue.reason}</span>
                   </li>
                 ))}
               </ul>
-            </details>
-          )}
+            )}
+          </details>
         </div>
       )}
     </section>
