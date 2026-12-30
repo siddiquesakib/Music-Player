@@ -6,16 +6,22 @@ export const KEYBOARD_SHORTCUT_GROUPS = [
     title: "Playback",
     items: [
       { keys: "Space", action: "Play / pause" },
-      { keys: "← / →", action: "Seek backward / forward 5 seconds" },
-      { keys: "Ctrl+← / Ctrl+→", action: "Previous / next track" },
+      { keys: "← / →", action: "Previous / next track" },
+      { keys: "Ctrl+← / Ctrl+→", action: "Seek backward / forward 5 seconds" },
       { keys: "Ctrl+↑ / Ctrl+↓", action: "Volume up / down" },
       { keys: "Ctrl+M", action: "Mute / unmute" },
     ],
   },
   {
-    title: "Library and lists",
+    title: "Track list focus",
     items: [
-      { keys: "↑ / ↓", action: "Select previous / next track in a track list" },
+      { keys: "↑ / ↓", action: "Focus previous / next visible track without playing" },
+      { keys: "Enter", action: "Play the focused track" },
+    ],
+  },
+  {
+    title: "Library and app",
+    items: [
       { keys: "Ctrl+F", action: "Focus library search" },
       { keys: "Ctrl+O", action: "Add music folder" },
       { keys: "Ctrl+N", action: "Create playlist" },
@@ -32,7 +38,13 @@ export const KEYBOARD_SHORTCUT_GROUPS = [
 
 export function classifyShortcutTarget(target) {
   if (!target || typeof target !== "object") {
-    return { editable: false, spaceBlocked: false, arrowBlocked: false };
+    return {
+      editable: false,
+      interactive: false,
+      trackRowSurface: false,
+      spaceBlocked: false,
+      arrowBlocked: false,
+    };
   }
   const tagName = String(target.tagName || "").toUpperCase();
   const role = String(target.getAttribute?.("role") || "").toLowerCase();
@@ -48,7 +60,7 @@ export function classifyShortcutTarget(target) {
       return false;
     }
   };
-  const spaceBlocked =
+  const interactive =
     editable ||
     tagName === "BUTTON" ||
     tagName === "A" ||
@@ -57,11 +69,24 @@ export function classifyShortcutTarget(target) {
     closest(
       'button, a, summary, [role="button"], [role="tab"], [role="slider"], [role="menuitem"], [role="option"]',
     );
+  const hasTrackRowClass = Boolean(
+    target.classList?.contains?.("track-row-main"),
+  );
+  const trackRowSurface =
+    hasTrackRowClass ||
+    (!interactive && closest(".track-row-main"));
+  const spaceBlocked = interactive;
   const arrowBlocked =
     editable ||
     ["slider", "listbox", "menu", "tablist"].includes(role) ||
     closest('.dropdown, [role="slider"], [role="listbox"], [role="menu"], [role="tablist"]');
-  return { editable, spaceBlocked, arrowBlocked };
+  return {
+    editable,
+    interactive,
+    trackRowSurface,
+    spaceBlocked,
+    arrowBlocked,
+  };
 }
 
 export function resolveShortcutCommand(event, context = {}) {
@@ -80,8 +105,8 @@ export function resolveShortcutCommand(event, context = {}) {
     if (lower === "n") return { type: "new-playlist" };
     if (lower === "q") return { type: "quit" };
     if (lower === "m") return { type: "toggle-mute" };
-    if (key === "ArrowLeft") return { type: "previous-track" };
-    if (key === "ArrowRight") return { type: "next-track" };
+    if (key === "ArrowLeft") return { type: "seek-backward" };
+    if (key === "ArrowRight") return { type: "seek-forward" };
     if (key === "ArrowUp") return { type: "volume-up" };
     if (key === "ArrowDown") return { type: "volume-down" };
     return null;
@@ -94,10 +119,14 @@ export function resolveShortcutCommand(event, context = {}) {
     return { type: "toggle-play" };
   }
   if (target.arrowBlocked) return null;
-  if (key === "ArrowLeft") return { type: "seek-backward" };
-  if (key === "ArrowRight") return { type: "seek-forward" };
+  if (key === "ArrowLeft") return { type: "previous-track" };
+  if (key === "ArrowRight") return { type: "next-track" };
   if (key === "ArrowUp") return { type: "navigate-up" };
   if (key === "ArrowDown") return { type: "navigate-down" };
+  if (key === "Enter") {
+    if (target.interactive && !target.trackRowSurface) return null;
+    return { type: "play-focused" };
+  }
   return null;
 }
 
