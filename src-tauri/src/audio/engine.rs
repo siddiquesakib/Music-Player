@@ -18,8 +18,9 @@ use tauri::{AppHandle, Emitter};
 
 use super::decoder::{TrackDecoder, TrackInfo};
 use super::output::{
-    build_output_from_prepared, prepare_output, OutputControl, OutputHandle, PreparedOutput,
-    StreamErrorCode,
+    build_output_from_prepared, list_output_devices, output_device_exists,
+    preferred_output_device_id, prepare_output, set_preferred_output_device_id, OutputControl,
+    OutputDevicesSnapshot, OutputHandle, PreparedOutput, StreamErrorCode,
 };
 use super::{AudioError, AudioErrorKind};
 
@@ -41,8 +42,9 @@ pub const DEFAULT_VOLUME: u8 = 100;
 /// How long the engine waits on the command channel while playing/paused
 /// before running another playback tick.
 const ENGINE_TICK: Duration = Duration::from_millis(8);
-/// Minimum interval between `player://position` events.
-const POSITION_EMIT_INTERVAL: Duration = Duration::from_millis(200);
+/// Minimum interval between `player://position` events (~20 Hz keeps lyric
+/// highlighting and the seek/progress UI responsive without flooding IPC).
+const POSITION_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum time to wait for the audio callback to acknowledge a seek flush.
 const SEEK_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 /// Base time to keep the output stream alive after all audio has been copied
@@ -163,6 +165,22 @@ pub struct PlaybackDiagnostics {
     pub recovery_attempts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_kind: Option<AudioErrorKind>,
+    /// Name of the output device currently rendering audio, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_device: Option<String>,
+    /// Stable CPAL ID of the active output device, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_device_id: Option<String>,
+    /// Number of channels in the active device output stream, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_channels: Option<u32>,
+    /// Human-readable channel mapping used for the active stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_channel_mapping: Option<String>,
+    /// Non-empty when the configured device was unavailable and playback fell
+    /// back to the system default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_device_fallback: Option<String>,
 }
 
 /// Lifecycle state of the audio-engine thread.
@@ -249,6 +267,10 @@ enum EngineCommand {
     },
     SetVolume {
         volume: u8,
+        reply: Reply,
+    },
+    SetOutputDevice {
+        device_id: Option<String>,
         reply: Reply,
     },
     Shutdown {
@@ -365,6 +387,33 @@ impl AudioEngine {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// Locally available CPAL output devices plus the current selection.
+    pub fn list_output_devices(&self) -> OutputDevicesSnapshot {
+        let diagnostics = self.diagnostics();
+        list_output_devices(
+            diagnostics.output_device,
+            diagnostics.output_device_fallback,
+        )
+    }
+
+    /// Select a specific local output device (or `None` for the system
+    /// default). Takes effect immediately when audio is active; otherwise on
+    /// the next playback start.
+    pub fn set_output_device(
+        &self,
+        device_id: Option<String>,
+    ) -> Result<PlaybackState, AudioError> {
+        self.request(|reply| EngineCommand::SetOutputDevice { device_id, reply })
+    }
+
+    /// Apply the saved startup preference without rejecting a currently
+    /// missing device. Playback later falls back to the system default and
+    /// reports that fallback in device diagnostics instead of silently
+    /// pretending the selected device is active.
+    pub fn restore_output_device_preference(&self, device_id: Option<String>) {
+        set_preferred_output_device_id(device_id);
     }
 
     /// Open `path` and start playback. File/output configuration validation
@@ -879,6 +928,10 @@ impl Engine {
                 self.set_volume(volume);
                 let _ = reply.send(Ok(self.publish_state()));
             }
+            EngineCommand::SetOutputDevice { device_id, reply } => {
+                let result = self.command_select_output_device(device_id);
+                let _ = reply.send(result);
+            }
             EngineCommand::Shutdown { reply } => {
                 let state = self.stop_playback();
                 self.shutdown_requested = true;
@@ -932,6 +985,122 @@ impl Engine {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn command_select_output_device(
+        &mut self,
+        device_id: Option<String>,
+    ) -> Result<PlaybackState, AudioError> {
+        let device_id = validate_output_device_selection(device_id, output_device_exists)?;
+        self.request_select_output_device(device_id)
+    }
+
+    fn request_select_output_device(
+        &mut self,
+        device_id: Option<String>,
+    ) -> Result<PlaybackState, AudioError> {
+        let previous = preferred_output_device_id();
+        set_preferred_output_device_id(device_id);
+        let Some(active) = self.active.as_ref() else {
+            lock_diagnostics(&self.diagnostics).output_device_fallback = None;
+            return Ok(self.publish_state());
+        };
+        let info = active.decoder.info().clone();
+        let current_device_id = active.output.device_id.clone();
+        let prepared =
+            match prepare_output(info.channels as u16, info.sample_rate, info.bits_per_sample) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    set_preferred_output_device_id(previous);
+                    return Err(err);
+                }
+            };
+        // If the resolved device is the one already rendering audio, no stream
+        // rebuild is needed.
+        if prepared.device_id == current_device_id {
+            {
+                let mut diagnostics = lock_diagnostics(&self.diagnostics);
+                diagnostics.output_device_fallback = prepared.fallback_reason.clone();
+            }
+            return Ok(self.publish_state());
+        }
+
+        let ActivePlayback {
+            mut decoder,
+            output: old_output,
+            seek_base,
+            ..
+        } = self.active.take().expect("checked active playback above");
+        let rendered = old_output.control.rendered_frames.load(Ordering::Acquire);
+        let mut resume_frame = seek_base.saturating_add(rendered);
+        if let Some(total) = info.total_frames {
+            resume_frame = resume_frame.min(total);
+        }
+        self.capture_output_diagnostics(&old_output);
+        drop(old_output);
+
+        let mode = match self.state.status {
+            PlaybackStatus::Playing => RecoveryMode::ResumePlaying,
+            _ => RecoveryMode::StayPaused,
+        };
+        let candidate = (|| -> Result<ActivePlayback, AudioError> {
+            let output = build_output_from_prepared(prepared, self.volume)?;
+            let actual_frame = decoder.seek(resume_frame)?;
+            let mut candidate = ActivePlayback {
+                decoder,
+                output,
+                seek_base: actual_frame,
+                pushed_frames: 0,
+                decoder_done: false,
+                pending: Vec::new(),
+                pending_offset: 0,
+                eof_since: None,
+            };
+            fill_buffer(&mut candidate)?;
+            Ok(candidate)
+        })();
+        let mut candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(err) => {
+                set_preferred_output_device_id(previous);
+                return Err(self.abort_with_error(err, true));
+            }
+        };
+        match mode {
+            RecoveryMode::ResumePlaying => {
+                candidate
+                    .output
+                    .control
+                    .paused
+                    .store(false, Ordering::Release);
+            }
+            RecoveryMode::StayPaused => {
+                candidate
+                    .output
+                    .control
+                    .paused
+                    .store(true, Ordering::Release);
+            }
+        }
+        if let Err(err) = candidate.output.play() {
+            set_preferred_output_device_id(previous);
+            return Err(self.abort_with_error(err, true));
+        }
+
+        let output_sample_rate = candidate.output.sample_rate;
+        let output_sample_format = candidate.output.format_label().to_string();
+        self.capture_output_diagnostics(&candidate.output);
+        self.active = Some(candidate);
+        self.state.status = match mode {
+            RecoveryMode::ResumePlaying => PlaybackStatus::Playing,
+            RecoveryMode::StayPaused => PlaybackStatus::Paused,
+        };
+        self.state.position_ms = frames_to_ms(resume_frame, info.sample_rate);
+        self.state.output_sample_rate = Some(output_sample_rate);
+        self.state.output_sample_format = Some(output_sample_format);
+        self.last_position_emit = Instant::now();
+        self.stall_watchdog.reset(Instant::now());
+        Ok(self.publish_state())
     }
 
     fn stop_playback(&mut self) -> PlaybackState {
@@ -1022,13 +1191,30 @@ impl Engine {
                     .control
                     .rendered_frames
                     .load(Ordering::Acquire);
-                let mut frames = active.seek_base.saturating_add(rendered);
+                let latency_ms = active.output.latency_ms();
+                let mut frames = audible_position_frames(
+                    active.seek_base,
+                    rendered,
+                    latency_ms,
+                    info.sample_rate,
+                );
                 if let Some(total) = info.total_frames {
                     frames = frames.min(total);
                 }
-                let ms = frames_to_ms(frames, info.sample_rate);
+                let mut ms = frames_to_ms(frames, info.sample_rate);
+                // Reported device latency can change between callbacks. Never
+                // regress a running position because of that jitter.
+                if self.state.status == PlaybackStatus::Playing && ms < self.state.position_ms {
+                    ms = self.state.position_ms;
+                    let from_ms = ((ms as u128 * info.sample_rate.max(1) as u128) / 1000)
+                        .min(u64::MAX as u128) as u64;
+                    frames = match info.total_frames {
+                        Some(total) => from_ms.min(total),
+                        None => from_ms,
+                    };
+                }
                 let eof_reached = active.decoder_done && rendered >= active.pushed_frames;
-                (frames, ms, eof_reached, active.output.latency_ms())
+                (frames, ms, eof_reached, latency_ms)
             }
             None => return,
         };
@@ -1386,12 +1572,17 @@ impl Engine {
             .control
             .rendered_frames
             .load(Ordering::Acquire);
-        let mut frames = active.seek_base.saturating_add(rendered);
+        let mut frames = audible_position_frames(
+            active.seek_base,
+            rendered,
+            active.output.latency_ms(),
+            info.sample_rate,
+        );
         if let Some(total) = info.total_frames {
             frames = frames.min(total);
         }
         let position_ms = frames_to_ms(frames, info.sample_rate);
-        // The stream stays running while paused; the callback outputs silence
+        // The callback outputs silence
         // without consuming audio or advancing the position, so seeks can still
         // complete their flush handshake and output errors remain detectable.
         active.output.control.paused.store(true, Ordering::Release);
@@ -1651,6 +1842,20 @@ impl Engine {
         diagnostics.callback_count = output.control.callback_count.load(Ordering::Relaxed);
         diagnostics.delivered_frames = output.control.rendered_frames.load(Ordering::Acquire);
         diagnostics.output_latency_ms = output.control.latency_ms();
+        diagnostics.output_device = Some(output.device_name.clone());
+        diagnostics.output_device_id = Some(output.device_id.clone());
+        diagnostics.output_channels = Some(u32::from(output.channels));
+        diagnostics.output_channel_mapping = Some(
+            if output.duplicate_mono_to_stereo {
+                "mono duplicated to stereo"
+            } else if output.downmix_stereo_to_mono {
+                "stereo downmixed to mono"
+            } else {
+                "exact channel layout"
+            }
+            .to_string(),
+        );
+        diagnostics.output_device_fallback = output.fallback_reason.clone();
     }
 
     fn note_recovery_attempt(&self) {
@@ -1763,6 +1968,46 @@ fn downmix_stereo_sample(left: i32, right: i32) -> i32 {
 fn frames_to_ms(frames: u64, sample_rate: u32) -> u64 {
     let sample_rate = sample_rate.max(1) as u128;
     ((frames as u128 * 1000) / sample_rate) as u64
+}
+
+fn validate_output_device_selection<F>(
+    device_id: Option<String>,
+    exists: F,
+) -> Result<Option<String>, AudioError>
+where
+    F: Fn(&str) -> bool,
+{
+    match device_id {
+        None => Ok(None),
+        Some(id) if id.trim().is_empty() => Ok(None),
+        Some(id) => {
+            if exists(&id) {
+                Ok(Some(id))
+            } else {
+                Err(AudioError::output_device_unavailable(
+                    "The selected audio output device is not available.",
+                    Some(format!(
+                        "output device id {id} is not currently exposed by CPAL"
+                    )),
+                ))
+            }
+        }
+    }
+}
+
+/// Convert rendered (device-buffer submitted) frames into an approximate
+/// audible position by subtracting the CPAL-reported latency. When the
+/// backend reports zero latency this is a no-op; the result never goes behind
+/// the segment's seek base.
+fn audible_position_frames(
+    seek_base: u64,
+    rendered_frames: u64,
+    latency_ms: u64,
+    sample_rate: u32,
+) -> u64 {
+    let rate = sample_rate.max(1) as u128;
+    let latency_frames = ((latency_ms as u128 * rate) / 1000).min(u64::MAX as u128) as u64;
+    seek_base.saturating_add(rendered_frames.saturating_sub(latency_frames))
 }
 
 /// Seek a freshly opened decoder to the requested playback start before any
@@ -2347,6 +2592,11 @@ mod tests {
             stall_count: 1,
             recovery_attempts: 2,
             last_error_kind: Some(AudioErrorKind::AudioStalled),
+            output_device: Some("Built-in Audio".into()),
+            output_device_id: Some("Built-in Audio".into()),
+            output_channels: Some(2),
+            output_channel_mapping: Some("exact channel layout".into()),
+            output_device_fallback: None,
         };
         let json = serde_json::to_value(&diagnostics).unwrap();
         assert_eq!(json["underruns"], 2);
@@ -2356,5 +2606,55 @@ mod tests {
         assert_eq!(json["stallCount"], 1);
         assert_eq!(json["recoveryAttempts"], 2);
         assert_eq!(json["lastErrorKind"], "audio_stalled");
+        assert_eq!(json["outputChannels"], 2);
+        assert_eq!(json["outputChannelMapping"], "exact channel layout");
+    }
+
+    #[test]
+    fn audible_position_subtracts_reported_latency_without_rewinding_before_seek_base() {
+        // 100 ms at 8 kHz is 800 frames; rendered 4000 from a 8000 seek base
+        // maps to an audible position of frame 11200 (1400 ms).
+        assert_eq!(audible_position_frames(8000, 4000, 100, 8000), 11200);
+        // Zero reported latency leaves the rendered position unchanged.
+        assert_eq!(audible_position_frames(400, 1200, 0, 48000), 1600);
+        // Latency larger than rendered frames clamps at the seek base.
+        assert_eq!(audible_position_frames(8000, 200, 100, 8000), 8000);
+        assert_eq!(audible_position_frames(0, 200, 100, 8000), 0);
+        // Fractional frame conversion floors rather than overshooting.
+        assert_eq!(audible_position_frames(0, 4800, 50, 44100), 2595);
+        assert_eq!(frames_to_ms(2595, 44100), 58);
+    }
+
+    #[test]
+    fn position_emit_interval_is_fine_grained_for_lyric_sync() {
+        assert!(POSITION_EMIT_INTERVAL <= Duration::from_millis(50));
+        assert!(ENGINE_TICK < POSITION_EMIT_INTERVAL);
+    }
+
+    #[test]
+    fn output_device_selection_rejects_missing_devices_before_changing_state() {
+        assert_eq!(
+            validate_output_device_selection(None, |_| false).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_output_device_selection(Some("  ".into()), |_| false).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_output_device_selection(Some("alsa:hw:0,0".into()), |id| {
+                id == "alsa:hw:0,0"
+            })
+            .unwrap(),
+            Some("alsa:hw:0,0".to_string())
+        );
+        let error =
+            validate_output_device_selection(Some("missing:device".into()), |_| false).unwrap_err();
+        assert_eq!(error.kind, AudioErrorKind::OutputDeviceUnavailable);
+        assert!(error.recoverable);
+        assert_eq!(
+            error.message,
+            "The selected audio output device is not available."
+        );
     }
 }

@@ -4,12 +4,15 @@
 //! it only touches atomics and the lock-free ring buffer consumer — no locks,
 //! allocations, logging, or file I/O.
 
+use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig, I24, U24};
+use cpal::{DeviceId, FromSample, Sample, SampleFormat, SizedSample, StreamConfig, I24, U24};
 use rtrb::{Consumer, Producer, RingBuffer};
+use serde::{Deserialize, Serialize};
 
 use super::AudioError;
 
@@ -635,6 +638,9 @@ pub struct OutputHandle {
     stream: cpal::Stream,
     pub producer: OutputProducer,
     pub control: Arc<OutputControl>,
+    pub device_name: String,
+    pub device_id: String,
+    pub fallback_reason: Option<String>,
     pub sample_rate: u32,
     /// Device output channel count (may differ from source for mono/stereo mapping).
     pub channels: u16,
@@ -731,29 +737,288 @@ where
     Ok((stream, producer))
 }
 
+/// Persisted/in-memory preference for a specific CPAL output device.
+/// `None` means "follow the system default output device".
+static PREFERRED_OUTPUT_DEVICE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn preferred_device_slot() -> &'static Mutex<Option<String>> {
+    PREFERRED_OUTPUT_DEVICE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn preferred_output_device_id() -> Option<String> {
+    match preferred_device_slot().lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+fn normalize_preferred_device_id(raw: Option<String>) -> Option<String> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Set or clear the preferred output device ID. Blank strings clear the
+/// preference so the system default is followed again.
+pub fn set_preferred_output_device_id(id: Option<String>) {
+    let normalized = normalize_preferred_device_id(id);
+    match preferred_device_slot().lock() {
+        Ok(mut guard) => *guard = normalized,
+        Err(poisoned) => *poisoned.into_inner() = normalized,
+    }
+}
+
+fn device_id_string(device: &cpal::Device) -> Option<String> {
+    device.id().ok().map(|id| id.to_string())
+}
+
+fn device_name_string(device: &cpal::Device) -> String {
+    device
+        .description()
+        .ok()
+        .map(|description| description.name().trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Unknown output device".to_string())
+}
+
+/// Human-readable description of a locally available output device, including
+/// the native-rate capabilities used by our no-resampling output selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_selected: bool,
+    pub sample_rates: Vec<u32>,
+    pub channels: Vec<u16>,
+    pub sample_formats: Vec<String>,
+}
+
+/// Snapshot returned to the UI for output device selection and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputDevicesSnapshot {
+    pub devices: Vec<OutputDeviceInfo>,
+    /// `None` means the system default device is selected.
+    pub selected_device_id: Option<String>,
+    /// Whether the persisted/selected device ID is currently available.
+    pub selected_device_available: bool,
+    pub default_device_id: Option<String>,
+    pub active_device_name: Option<String>,
+    /// Non-empty when the preferred device was missing and the engine fell
+    /// back to the system default.
+    pub fallback_reason: Option<String>,
+}
+
+fn device_capabilities(device: &cpal::Device) -> (Vec<u32>, Vec<u16>, Vec<String>) {
+    let mut rates = BTreeMap::new();
+    let mut channels = BTreeMap::new();
+    let mut formats = BTreeMap::new();
+    if let Ok(configs) = device.supported_output_configs() {
+        for config in configs {
+            let mut rate = config.min_sample_rate();
+            loop {
+                rates.insert(rate, ());
+                if rate >= config.max_sample_rate() {
+                    break;
+                }
+                rate = rate.saturating_mul(2).max(rate + 1);
+            }
+            channels.insert(config.channels(), ());
+            formats.insert(sample_format_label(config.sample_format()), ());
+        }
+    }
+    (
+        rates.keys().copied().collect(),
+        channels.keys().copied().collect(),
+        formats.keys().copied().map(|s| (*s).to_string()).collect(),
+    )
+}
+
+/// Enumerate output devices on the default CPAL host. The system default is
+/// always included even when the backend omits it from `host.devices()`.
+pub fn list_output_devices(
+    active_device_name: Option<String>,
+    fallback_reason: Option<String>,
+) -> OutputDevicesSnapshot {
+    let host = cpal::default_host();
+    let default_device = host.default_output_device();
+    let default_id = default_device.as_ref().and_then(device_id_string);
+    let selected = preferred_output_device_id();
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut devices = Vec::new();
+    let mut candidates: Vec<cpal::Device> = host.devices().ok().into_iter().flatten().collect();
+    if let Some(default) = default_device {
+        let already_listed = default_id.as_deref().is_some_and(|id| {
+            candidates
+                .iter()
+                .any(|device| device_id_string(device).as_deref() == Some(id))
+        });
+        if !already_listed {
+            candidates.push(default);
+        }
+    }
+
+    for device in candidates {
+        let id = match device_id_string(&device) {
+            Some(id) => id,
+            None => format!("name:{}", device_name_string(&device)),
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let (sample_rates, channels, sample_formats) = device_capabilities(&device);
+        devices.push(OutputDeviceInfo {
+            is_default: default_id.as_deref() == Some(id.as_str()),
+            is_selected: selected.as_deref() == Some(id.as_str()),
+            id,
+            name: device_name_string(&device),
+            sample_rates,
+            channels,
+            sample_formats,
+        });
+    }
+    devices.sort_by(|a, b| {
+        a.is_default
+            .cmp(&b.is_default)
+            .reverse()
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let selected_available = selected_device_available(&devices, selected.as_deref());
+    let fallback_reason = if selected.is_some() && !selected_available {
+        fallback_reason.or_else(|| {
+            Some(
+                "The selected output device is unavailable; the system default will be used."
+                    .to_string(),
+            )
+        })
+    } else {
+        None
+    };
+
+    OutputDevicesSnapshot {
+        devices,
+        selected_device_id: selected,
+        selected_device_available: selected_available,
+        default_device_id: default_id,
+        active_device_name,
+        fallback_reason,
+    }
+}
+
+fn selected_device_available(devices: &[OutputDeviceInfo], selected: Option<&str>) -> bool {
+    match selected {
+        None => true,
+        Some(selected_id) => devices.iter().any(|device| device.id == selected_id),
+    }
+}
+
+fn device_matches_id(device: &cpal::Device, id: &str) -> bool {
+    device_id_string(device).as_deref() == Some(id)
+        || format!("name:{}", device_name_string(device)) == id
+}
+
+/// Whether a preferred device ID is currently exposed by the CPAL host.
+pub fn output_device_exists(device_id: &str) -> bool {
+    let device_id = device_id.trim();
+    if device_id.is_empty() {
+        return false;
+    }
+    let host = cpal::default_host();
+    if let Some(default) = host.default_output_device() {
+        if device_matches_id(&default, device_id) {
+            return true;
+        }
+    }
+    host.devices()
+        .ok()
+        .into_iter()
+        .flatten()
+        .any(|device| device_matches_id(&device, device_id))
+}
+
+fn resolve_preferred_device(preferred: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    if preferred.starts_with("name:") {
+        if let Some(default) = host.default_output_device() {
+            if device_matches_id(&default, preferred) {
+                return Some(default);
+            }
+        }
+        return host
+            .devices()
+            .ok()?
+            .find(|device| device_matches_id(device, preferred));
+    }
+    DeviceId::from_str(preferred)
+        .ok()
+        .and_then(|id| host.device_by_id(&id))
+}
+
+/// Resolve the preferred output device, falling back to the system default when
+/// the preferred device has been disconnected or is no longer valid.
+fn resolve_output_device() -> Result<(cpal::Device, String, String, Option<String>), AudioError> {
+    let host = cpal::default_host();
+    let fallback_reason;
+    let device = match preferred_output_device_id() {
+        Some(preferred) => match resolve_preferred_device(&preferred) {
+            Some(device) => {
+                fallback_reason = None;
+                device
+            }
+            None => {
+                fallback_reason = Some(
+                    "The selected output device is no longer available; using the system default."
+                        .to_string(),
+                );
+                host.default_output_device().ok_or_else(|| {
+                    AudioError::output_device_unavailable(
+                        "No audio output device is available.",
+                        fallback_reason.clone(),
+                    )
+                })?
+            }
+        },
+        None => {
+            fallback_reason = None;
+            host.default_output_device().ok_or_else(|| {
+                AudioError::output_device_unavailable("No audio output device is available.", None)
+            })?
+        }
+    };
+    let name = device_name_string(&device);
+    let id = device_id_string(&device).unwrap_or_else(|| format!("name:{name}"));
+    Ok((device, name, id, fallback_reason))
+}
+
 /// Validated output device/config selection. Keeping preparation separate from
 /// stream construction lets the engine validate a new track's output
 /// compatibility before tearing down currently working playback.
 pub struct PreparedOutput {
     device: cpal::Device,
+    pub device_name: String,
+    pub device_id: String,
+    pub fallback_reason: Option<String>,
     config: StreamConfig,
     chosen: ChosenOutput,
     capacity: usize,
     source_bits_per_sample: u32,
 }
 
-/// Query the default output device and validate a native-rate configuration
-/// for the source. Performs device/config validation only; no stream is created
-/// and no existing stream is disturbed.
+/// Query the selected (or default) output device and validate a native-rate
+/// configuration for the source. Performs device/config validation only; no
+/// stream is created and no existing stream is disturbed.
 pub fn prepare_output(
     source_channels: u16,
     source_sample_rate: u32,
     source_bits_per_sample: u32,
 ) -> Result<PreparedOutput, AudioError> {
-    let host = cpal::default_host();
-    let device = host.default_output_device().ok_or_else(|| {
-        AudioError::output_device_unavailable("No audio output device is available.", None)
-    })?;
+    let (device, device_name, device_id, fallback_reason) = resolve_output_device()?;
 
     let supported: Vec<cpal::SupportedStreamConfigRange> = device
         .supported_output_configs()
@@ -801,6 +1066,9 @@ pub fn prepare_output(
     let capacity = ring_capacity(chosen.sample_rate, chosen.channels);
     Ok(PreparedOutput {
         device,
+        device_name,
+        device_id,
+        fallback_reason,
         config,
         chosen,
         capacity,
@@ -815,6 +1083,9 @@ pub fn build_output_from_prepared(
 ) -> Result<OutputHandle, AudioError> {
     let PreparedOutput {
         device,
+        device_name,
+        device_id,
+        fallback_reason,
         config,
         chosen,
         capacity,
@@ -939,6 +1210,9 @@ pub fn build_output_from_prepared(
         stream,
         producer,
         control,
+        device_name,
+        device_id,
+        fallback_reason,
         sample_rate: chosen.sample_rate,
         channels: chosen.channels,
         duplicate_mono_to_stereo: chosen.duplicate_mono_to_stereo,
@@ -961,6 +1235,38 @@ mod tests {
             min_sample_rate: min,
             max_sample_rate: max,
         }
+    }
+
+    fn device_info(id: &str, name: &str) -> OutputDeviceInfo {
+        OutputDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            is_default: false,
+            is_selected: false,
+            sample_rates: vec![48_000],
+            channels: vec![2],
+            sample_formats: vec!["f32".into()],
+        }
+    }
+
+    #[test]
+    fn selected_device_availability_handles_default_available_and_missing_ids() {
+        let devices = vec![device_info("a", "Alpha"), device_info("b", "Beta")];
+        assert!(selected_device_available(&devices, None));
+        assert!(selected_device_available(&devices, Some("b")));
+        assert!(!selected_device_available(&devices, Some("missing")));
+        assert!(!output_device_exists("  "));
+        assert!(!output_device_exists(""));
+    }
+
+    #[test]
+    fn preferred_device_id_trims_and_blank_clears_selection() {
+        assert_eq!(
+            normalize_preferred_device_id(Some("  alsa:hw:0,0  ".into())).as_deref(),
+            Some("alsa:hw:0,0")
+        );
+        assert_eq!(normalize_preferred_device_id(Some("   ".into())), None);
+        assert_eq!(normalize_preferred_device_id(None), None);
     }
 
     #[test]

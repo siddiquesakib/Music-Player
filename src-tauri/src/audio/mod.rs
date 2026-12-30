@@ -13,6 +13,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use engine::{AudioEngine, EngineHealth, PlaybackDiagnostics, PlaybackState};
+pub use output::OutputDevicesSnapshot;
 
 /// Stable categories for audio failures crossing the Tauri IPC boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
