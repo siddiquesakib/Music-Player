@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { coverageStatusLabel } from "../lyricsUtils";
 import { trackTitle } from "../trackFormat";
+import LyricsCoverageAudit from "./LyricsCoverageAudit";
 
 function errorMessage(err) {
   if (typeof err === "string") return err;
@@ -336,6 +338,22 @@ export default function DiagnosticsPanel({
                 <dt>Output sample format</dt>
                 <dd>{displayValue(engineState?.outputSampleFormat)}</dd>
               </div>
+              <div>
+                <dt>Output channels</dt>
+                <dd>{displayValue(diagnostics?.outputChannels)}</dd>
+              </div>
+              <div>
+                <dt>Channel mapping</dt>
+                <dd>{displayValue(diagnostics?.outputChannelMapping)}</dd>
+              </div>
+              <div>
+                <dt>Active output device</dt>
+                <dd>{displayValue(diagnostics?.outputDevice)}</dd>
+              </div>
+              <div>
+                <dt>Device fallback</dt>
+                <dd>{displayValue(diagnostics?.outputDeviceFallback)}</dd>
+              </div>
             </dl>
           </section>
 
@@ -424,11 +442,27 @@ export default function DiagnosticsPanel({
                     <dd>{displayValue(lyricsDiagnostics.selectedDetail)}</dd>
                   </div>
                   <div>
+                    <dt>Coverage status</dt>
+                    <dd>
+                      {coverageStatusLabel(lyricsDiagnostics.coverageStatus)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Coverage reason</dt>
+                    <dd>{displayValue(lyricsDiagnostics.coverageReason)}</dd>
+                  </div>
+                  <div>
+                    <dt>Selection reason</dt>
+                    <dd>{displayValue(lyricsDiagnostics.selectionReason)}</dd>
+                  </div>
+                  <div>
                     <dt>Parsed lines</dt>
                     <dd>
                       {displayValue(lyricsDiagnostics.lineCount)} total ·{" "}
                       {displayValue(lyricsDiagnostics.timestampedLineCount)}{" "}
                       timestamped ·{" "}
+                      {displayValue(lyricsDiagnostics.malformedLineCount)}{" "}
+                      malformed ·{" "}
                       {lyricsDiagnostics.synchronized ? "synchronized" : "plain"}
                     </dd>
                   </div>
@@ -437,6 +471,32 @@ export default function DiagnosticsPanel({
                     <dd>
                       {displayValue(lyricsDiagnostics.plainTextLines)} lines ·{" "}
                       {displayValue(lyricsDiagnostics.plainTextLength)} chars
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Sync adjustment</dt>
+                    <dd>
+                      {Number.isFinite(Number(lyricsDiagnostics.syncOffsetMs))
+                        ? `${lyricsDiagnostics.syncOffsetMs} ms`
+                        : "—"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>User lyrics saved</dt>
+                    <dd>{displayValue(lyricsDiagnostics.userLyricsPresent)}</dd>
+                  </div>
+                  <div>
+                    <dt>User lyrics file</dt>
+                    <dd>
+                      {displayValue(
+                        lyricsDiagnostics.userLyricsSourceFileName,
+                      )}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>User lyrics synchronized</dt>
+                    <dd>
+                      {displayValue(lyricsDiagnostics.userLyricsSynchronized)}
                     </dd>
                   </div>
                 </dl>
@@ -476,11 +536,10 @@ export default function DiagnosticsPanel({
                                     candidate.synchronized
                                       ? "synchronized"
                                       : "plain"
-                                  }${
-                                    candidate.exactStemMatch
-                                      ? ""
-                                      : ", case-insensitive stem"
                                   }`
+                                : ""}
+                              {candidate.matchReason
+                                ? ` · matched by: ${candidate.matchReason}`
                                 : ""}
                             </li>
                           ),
@@ -525,6 +584,8 @@ export default function DiagnosticsPanel({
               </p>
             )}
           </section>
+
+          <LyricsCoverageAudit />
 
           <section className="diagnostics-section diagnostics-section-wide" aria-label="Last structured error">
             <h3>Last Structured Audio Error</h3>

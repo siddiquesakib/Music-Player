@@ -1,6 +1,12 @@
 import { memo, useEffect } from "react";
 import AlbumArtwork from "./AlbumArtwork";
 import {
+  coverageStatusLabel,
+  formatSyncOffset,
+  hasLyrics,
+  lyricsSourceIndicator,
+} from "../lyricsUtils";
+import {
   formatBitDepth,
   formatChannels,
   formatDuration,
@@ -12,7 +18,15 @@ import {
   trackTitle,
 } from "../trackFormat";
 
-function TrackDetails({ track, onClose }) {
+function TrackDetails({
+  track,
+  lyricsDocument = null,
+  lyricsDiagnostics = null,
+  lyricsLoading = false,
+  fileAvailable = null,
+  fileChecking = false,
+  onClose,
+}) {
   useEffect(() => {
     function handleKeyDown(event) {
       if (event.key === "Escape") onClose?.();
@@ -25,6 +39,80 @@ function TrackDetails({ track, onClose }) {
 
   const title = trackTitle(track);
   const artist = trackArtist(track);
+  const lyricsAvailable = hasLyrics(lyricsDocument);
+  let selectedLyrics = "—";
+  if (lyricsLoading) {
+    selectedLyrics = "Loading…";
+  } else if (lyricsAvailable) {
+    selectedLyrics = lyricsSourceIndicator(lyricsDocument) || "Local lyrics";
+  } else if (lyricsDocument?.source === "invalid") {
+    selectedLyrics = "Local lyrics rejected";
+  } else if (lyricsDocument) {
+    selectedLyrics = "No local lyrics found";
+  }
+  let lyricsSync = "—";
+  if (lyricsLoading) {
+    lyricsSync = "Loading…";
+  } else if (lyricsAvailable) {
+    lyricsSync = lyricsDocument.synchronized
+      ? `Synchronized${
+          lyricsDocument.syncOffsetMs
+            ? ` · ${formatSyncOffset(lyricsDocument.syncOffsetMs)} adjustment`
+            : ""
+        }`
+      : "Unsynchronized (plain text)";
+  }
+  let embeddedLyrics = "—";
+  if (lyricsLoading) {
+    embeddedLyrics = "Loading…";
+  } else if (lyricsDiagnostics) {
+    embeddedLyrics = lyricsDiagnostics.embeddedDetected
+      ? `Detected${
+          lyricsDiagnostics.embeddedTags?.length
+            ? ` (${lyricsDiagnostics.embeddedTags.join(", ")})`
+            : ""
+        }`
+      : "Not detected";
+  }
+  let lyricsStatus = "—";
+  if (lyricsLoading) {
+    lyricsStatus = "Loading…";
+  } else if (lyricsDiagnostics) {
+    const label = coverageStatusLabel(lyricsDiagnostics.coverageStatus);
+    lyricsStatus = lyricsDiagnostics.coverageReason
+      ? `${label} · ${lyricsDiagnostics.coverageReason}`
+      : label;
+  } else if (lyricsDocument?.coverageStatus) {
+    lyricsStatus = coverageStatusLabel(lyricsDocument.coverageStatus);
+  }
+  const lyricsSelection =
+    lyricsLoading
+      ? "Loading…"
+      : lyricsDiagnostics?.selectionReason || "—";
+  const lyricsCounts = lyricsLoading
+    ? "Loading…"
+    : lyricsDiagnostics
+      ? `${lyricsDiagnostics.lineCount ?? 0} total · ${
+          lyricsDiagnostics.timestampedLineCount ?? 0
+        } timed · ${lyricsDiagnostics.malformedLineCount ?? 0} malformed`
+      : "—";
+  const rejectedReasons = Array.isArray(lyricsDiagnostics?.rejectedReasons)
+    ? lyricsDiagnostics.rejectedReasons
+    : [];
+  const rejectedSummary = lyricsLoading
+    ? "Loading…"
+    : rejectedReasons.length > 0
+      ? `${rejectedReasons.length} reason${
+          rejectedReasons.length === 1 ? "" : "s"
+        } · ${rejectedReasons[0]}`
+      : "None";
+  const fileAvailability = fileChecking
+    ? "Checking…"
+    : fileAvailable === true
+      ? "Available"
+      : fileAvailable === false
+        ? "Missing or unreadable"
+        : "—";
   const fields = [
     ["Title", title],
     ["Artist", artist],
@@ -43,6 +131,15 @@ function TrackDetails({ track, onClose }) {
     ["Channels", formatChannels(track.channels)],
     ["Duration", formatDuration(track.durationMs)],
     ["File Size", formatFileSize(track.sizeBytes)],
+    ["File Availability", fileAvailability],
+    ["Artwork", track.artworkPath ? "Available (embedded)" : "Not available"],
+    ["Embedded Lyrics", embeddedLyrics],
+    ["Lyrics Status", lyricsStatus],
+    ["Selected Lyrics Source", selectedLyrics],
+    ["Selection Reason", lyricsSelection],
+    ["Lyrics Lines", lyricsCounts],
+    ["Rejected Lyrics Sources", rejectedSummary],
+    ["Lyrics Synchronization", lyricsSync],
     ["Location", track.path || "—"],
   ];
 
