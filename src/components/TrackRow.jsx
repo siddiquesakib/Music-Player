@@ -19,10 +19,15 @@ function TrackRow({
   isChecked = false,
   actions = null,
   onSelect,
+  onPlay = null,
   onToggleSelect,
+  onOpenArtist = null,
+  onOpenAlbum = null,
   onShowDetails,
 }) {
   const title = trackTitle(track);
+  const hasArtistName = Boolean(track.artist && track.artist.trim());
+  const hasAlbumName = Boolean(track.album && track.album.trim());
   const rowClasses = [
     "track-row",
     track.offline ? "track-row-offline" : "",
@@ -44,20 +49,30 @@ function TrackRow({
             className="track-select-checkbox"
             checked={isChecked}
             onChange={() => onToggleSelect?.(track)}
-            onClick={(event) => event.stopPropagation()}
             aria-label={isChecked ? `Deselect ${title}` : `Select ${title}`}
             title={isChecked ? `Deselect ${title}` : `Select ${title}`}
           />
         </span>
       )}
-      <button
-        type="button"
+      <div
         className={`track-row-main${showTrackNumber ? " track-row-main-numbered" : ""}`}
-        onClick={() => onSelect?.(track)}
+        tabIndex={0}
+        onClick={(event) => {
+          if (event.target.closest?.(".track-link")) return;
+          onSelect?.(track);
+        }}
+        onDoubleClick={(event) => {
+          if (event.target.closest?.(".track-link")) return;
+          event.preventDefault();
+          onPlay?.(track);
+        }}
+        onFocus={(event) => {
+          if (event.target === event.currentTarget) onSelect?.(track);
+        }}
         title={
           track.offline
-            ? `${track.path} — offline (folder not currently selected)`
-            : track.path
+            ? `${track.path} — offline (folder not currently selected); single-click to focus, double-click to play`
+            : `${track.path} — single-click to focus, double-click to play`
         }
         aria-current={isActive ? "true" : undefined}
       >
@@ -96,11 +111,41 @@ function TrackRow({
             </span>
           )}
         </span>
-        <span className="track-artist">{trackArtist(track)}</span>
-        <span className="track-album">{trackAlbum(track)}</span>
+        {hasArtistName && onOpenArtist ? (
+          <button
+            type="button"
+            className="track-artist track-link"
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenArtist(track);
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+            title={`Open artist ${trackArtist(track)}`}
+          >
+            {trackArtist(track)}
+          </button>
+        ) : (
+          <span className="track-artist">{trackArtist(track)}</span>
+        )}
+        {hasAlbumName && onOpenAlbum ? (
+          <button
+            type="button"
+            className="track-album track-link"
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenAlbum(track);
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+            title={`Open album: ${trackAlbum(track)}`}
+          >
+            {trackAlbum(track)}
+          </button>
+        ) : (
+          <span className="track-album">{trackAlbum(track)}</span>
+        )}
         <span className="track-format">{(track.format || "").toUpperCase()}</span>
         <span className="track-duration">{formatDuration(track.durationMs)}</span>
-      </button>
+      </div>
       <div className="track-row-actions">
         <button
           type="button"
