@@ -47,10 +47,10 @@ function event(key, overrides = {}) {
 test("shortcut resolver handles playback, navigation, and app commands", () => {
   assert.deepEqual(resolveShortcutCommand(event(" ")), { type: "toggle-play" });
   assert.deepEqual(resolveShortcutCommand(event("ArrowLeft")), {
-    type: "seek-backward",
+    type: "previous-track",
   });
   assert.deepEqual(resolveShortcutCommand(event("ArrowRight")), {
-    type: "seek-forward",
+    type: "next-track",
   });
   assert.deepEqual(resolveShortcutCommand(event("ArrowUp")), {
     type: "navigate-up",
@@ -75,11 +75,11 @@ test("shortcut resolver handles playback, navigation, and app commands", () => {
   });
   assert.deepEqual(
     resolveShortcutCommand(event("ArrowLeft", { ctrlKey: true })),
-    { type: "previous-track" },
+    { type: "seek-backward" },
   );
   assert.deepEqual(
     resolveShortcutCommand(event("ArrowRight", { metaKey: true })),
-    { type: "next-track" },
+    { type: "seek-forward" },
   );
   assert.deepEqual(
     resolveShortcutCommand(event("ArrowUp", { ctrlKey: true })),
