@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "my-music-player",
+  "productName": "My Music Player",
   "version": "0.1.0",
   "identifier": "com.ts.my-music-player",
   "build": {
@@ -12,9 +12,13 @@
   "app": {
     "windows": [
       {
-        "title": "my-music-player",
-        "width": 800,
-        "height": 600
+        "title": "My Music Player",
+        "width": 1024,
+        "height": 768,
+        "minWidth": 640,
+        "minHeight": 480,
+        "resizable": true,
+        "center": true
       }
     ],
     "security": {
@@ -23,13 +27,23 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["deb"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "category": "Music",
+    "shortDescription": "Local lossless FLAC and WAV music player",
+    "longDescription": "A local-first desktop music player for FLAC and WAV libraries with playlists, queue management, synchronized local lyrics, output device selection, diagnostics, and local backup and restore.",
+    "copyright": "Copyright © 2026",
+    "linux": {
+      "deb": {
+        "depends": ["libasound2"]
+      }
+    }
   }
 }
