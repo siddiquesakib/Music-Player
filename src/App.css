@@ -3469,11 +3469,31 @@ body,
 }
 
 .sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
   padding: 2px 10px 4px;
   color: #f5f5f9;
   font-size: 14px;
   font-weight: 650;
   letter-spacing: 0.015em;
+}
+
+.sidebar-brand-icon {
+  display: block;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 5px;
+  object-fit: contain;
+}
+
+.sidebar-brand-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sidebar-nav {
@@ -6129,4 +6149,239 @@ input[type="range"].volume-bar:disabled::-webkit-slider-thumb {
   .library-controls-bottom {
     padding-top: 4px;
   }
+}
+
+/* Phase 14 — active track location, audio/UI consistency */
+
+.main-scroll {
+  scrollbar-gutter: stable;
+}
+
+.main-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+
+.main-scroll::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.16);
+  background-clip: padding-box;
+}
+
+.main-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.26);
+}
+
+.track-row {
+  transition:
+    background-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.track-row.active {
+  background-color: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 2px 0 0 rgba(236, 236, 245, 0.88);
+}
+
+.track-row.active .track-title {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.track-row.active .track-artist,
+.track-row.active .track-album {
+  color: #b9b9c4;
+}
+
+.track-row.selected {
+  background-color: rgba(178, 188, 232, 0.075);
+  box-shadow: inset 0 0 0 1px rgba(178, 188, 232, 0.32);
+}
+
+.track-row.selected:not(.active) .track-title {
+  color: #ffffff;
+}
+
+.track-row.active.selected {
+  background-color: rgba(255, 255, 255, 0.075);
+  box-shadow:
+    inset 2px 0 0 rgba(236, 236, 245, 0.88),
+    inset 0 0 0 1px rgba(178, 188, 232, 0.32);
+}
+
+.track-row-checked:not(.active):not(.selected) {
+  background-color: rgba(255, 255, 255, 0.045);
+}
+
+.active-track-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 0 24px 8px;
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 9px;
+  background-color: rgba(255, 255, 255, 0.035);
+  color: #9a9aa6;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.active-track-notice-action {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 7px;
+  background-color: rgba(255, 255, 255, 0.06);
+  color: #e8e8ef;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.active-track-notice-action:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+  background-color: rgba(255, 255, 255, 0.11);
+  color: #ffffff;
+}
+
+.topbar-diagnostics-button,
+.history-nav-button {
+  height: 28px;
+}
+
+.detail-back-button {
+  min-height: 28px;
+  border-radius: 8px;
+}
+
+.library-button {
+  min-height: 28px;
+}
+
+.library-empty {
+  padding: 16px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  border-radius: 10px;
+  background-color: rgba(255, 255, 255, 0.02);
+  color: #8f8f9a;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.library-empty-state {
+  border-color: rgba(255, 255, 255, 0.065);
+  border-radius: 10px;
+  background-color: rgba(255, 255, 255, 0.02);
+}
+
+.library-error {
+  padding: 6px 8px;
+  border: 1px solid rgba(242, 139, 130, 0.22);
+  border-radius: 7px;
+  background-color: rgba(242, 139, 130, 0.06);
+}
+
+.library-button:focus-visible,
+.detail-back-button:focus-visible,
+.track-header-sort:focus-visible,
+.settings-small-button:focus-visible,
+.player-error-retry:focus-visible,
+.active-track-notice-action:focus-visible,
+.dialog-button:focus-visible,
+.dialog-close:focus-visible,
+.toast-dismiss:focus-visible,
+.icon-button:focus-visible,
+.track-details-button:focus-visible,
+.track-more-button:focus-visible {
+  outline: 2px solid rgba(178, 188, 232, 0.65);
+  outline-offset: 2px;
+}
+
+.sidebar-item:focus-visible {
+  outline: 2px solid rgba(178, 188, 232, 0.5);
+  outline-offset: -2px;
+}
+
+.library-button:disabled,
+.detail-back-button:disabled,
+.settings-small-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (max-width: 700px) {
+  .active-track-notice {
+    margin-left: 18px;
+    margin-right: 18px;
+  }
+}
+
+/* ---------- Phase 15: About tab branding ---------- */
+
+.settings-about-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 4px 0;
+}
+
+.settings-about-icon {
+  display: block;
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  object-fit: contain;
+}
+
+.settings-about-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-about-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: #f3f3f7;
+}
+
+.settings-about-version {
+  margin: 0;
+  font-size: 12.5px;
+  color: #b7b7c4;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-about-meta {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 18px;
+  margin: 6px 0 0;
+  font-size: 12.5px;
+}
+
+.settings-about-meta > div {
+  display: contents;
+}
+
+.settings-about-meta dt {
+  color: #8f8f9c;
+}
+
+.settings-about-meta dd {
+  margin: 0;
+  color: #dedee7;
+  word-break: break-word;
 }

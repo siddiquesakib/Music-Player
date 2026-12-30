@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -53,6 +54,10 @@ import {
   toggleMuteVolume,
 } from "./keyboardShortcuts";
 import { normalizePlayerViewMode } from "./playbackUiUtils";
+import {
+  centeredScrollTop,
+  getActiveTrackVisibility,
+} from "./activeTrackScroll";
 import {
   nextFocusedTrackId,
   playlistTracksForContextAction,
@@ -135,6 +140,7 @@ function App() {
   const [sort, setSort] = useState(DEFAULT_SORT);
   const [selectedTrackId, setSelectedTrackId] = useState(null);
   const [selectedTrackIds, setSelectedTrackIds] = useState([]);
+  const [revealActiveTrackRequest, setRevealActiveTrackRequest] = useState(0);
   const [detailsTrackId, setDetailsTrackId] = useState(null);
   const [queueOpen, setQueueOpen] = useState(false);
   const [playlistDialog, setPlaylistDialog] = useState(null);
@@ -171,6 +177,7 @@ function App() {
   });
 
   const searchInputRef = useRef(null);
+  const mainScrollRef = useRef(null);
   const pendingSearchFocusRef = useRef(false);
   const lyricsRequestRef = useRef(0);
   const detailsLyricsRequestRef = useRef(0);
@@ -392,6 +399,47 @@ function App() {
     if (!playerState.path) return null;
     return trackByPath.get(playerState.path) ?? currentQueueTrack ?? null;
   }, [playerState.path, trackByPath, currentQueueTrack]);
+  const isAllSongsView = activeView === "songs" && !inDetailView;
+  const activeTrackVisibility = useMemo(
+    () =>
+      getActiveTrackVisibility({
+        activeTrack,
+        activeTrackPath: playerState.path,
+        visibleTracks: sortedTracks,
+        libraryLoaded: library.loaded,
+      }),
+    [activeTrack, library.loaded, playerState.path, sortedTracks],
+  );
+
+  useLayoutEffect(() => {
+    if (!isAllSongsView || activeTrackVisibility !== "visible") return;
+    const scroller = mainScrollRef.current;
+    const trackId = activeTrack?.id;
+    if (!scroller || trackId == null) return;
+    const row = scroller.querySelector(
+      `.track-row[data-track-id="${String(trackId).replace(/"/g, '\\"')}"]`,
+    );
+    if (!row) return;
+    const rowRect = row.getBoundingClientRect();
+    const containerRect = scroller.getBoundingClientRect();
+    const target = centeredScrollTop({
+      rowTop: rowRect.top,
+      rowHeight: rowRect.height,
+      containerTop: containerRect.top,
+      scrollTop: scroller.scrollTop,
+      containerHeight: scroller.clientHeight,
+      scrollHeight: scroller.scrollHeight,
+    });
+    if (Math.abs(scroller.scrollTop - target) > 2) {
+      scroller.scrollTop = target;
+    }
+  }, [
+    activeTrack?.id,
+    activeTrackVisibility,
+    isAllSongsView,
+    playerState.path,
+    revealActiveTrackRequest,
+  ]);
   const detailsTrack =
     detailsTrackId == null
       ? null
@@ -1220,6 +1268,12 @@ function App() {
   const handleClearAllSearchAndFilters = useCallback(() => {
     setSearchQuery("");
     setFilters(EMPTY_FILTERS);
+  }, []);
+
+  const handleRevealActiveTrack = useCallback(() => {
+    setSearchQuery("");
+    setFilters(EMPTY_FILTERS);
+    setRevealActiveTrackRequest((value) => value + 1);
   }, []);
 
   const setAlbumDetail = useCallback(
@@ -2082,6 +2136,28 @@ function App() {
 
     return (
       <div className="view-content" key="songs">
+        {activeTrackVisibility === "hidden" && (
+          <div className="active-track-notice" role="status">
+            <span>Current track is hidden by the current search or filters.</span>
+            <button
+              type="button"
+              className="active-track-notice-action"
+              onClick={handleRevealActiveTrack}
+            >
+              Show current track
+            </button>
+          </div>
+        )}
+        {activeTrackVisibility === "offline" && (
+          <div className="active-track-notice" role="status">
+            <span>Current track is offline and not listed in All Songs.</span>
+          </div>
+        )}
+        {activeTrackVisibility === "unavailable" && (
+          <div className="active-track-notice" role="status">
+            <span>Current track is not available in the All Songs library.</span>
+          </div>
+        )}
         {sortedTracks.length === 0 ? (
           renderEmptySearchState("tracks")
         ) : (
@@ -2141,6 +2217,7 @@ function App() {
       />
       <main className="main">
         <div
+          ref={mainScrollRef}
           className={`main-scroll${showLibraryControls ? " with-library-controls" : ""}`}
         >
           <TopBar

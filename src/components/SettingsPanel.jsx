@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
+import { getName, getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
+import appIcon from "../assets/app-icon.png";
 import { formatSyncOffset, lyricsSourceIndicator } from "../lyricsUtils";
 import { KEYBOARD_SHORTCUT_GROUPS } from "../keyboardShortcuts";
 import {
@@ -17,7 +19,12 @@ const TABS = [
   { key: "data", label: "Backup & Data" },
   { key: "appearance", label: "Appearance" },
   { key: "shortcuts", label: "Shortcuts" },
+  { key: "about", label: "About" },
 ];
+
+const FALLBACK_APP_NAME = "My Music Player";
+const FALLBACK_APP_VERSION = "0.1.0";
+const APP_IDENTIFIER = "com.ts.my-music-player";
 
 function errorMessage(err) {
   if (typeof err === "string") return err;
@@ -73,6 +80,28 @@ export default function SettingsPanel({
   const [savingKey, setSavingKey] = useState(null);
   const [settingError, setSettingError] = useState(null);
   const [syncBusy, setSyncBusy] = useState(false);
+  const [appInfo, setAppInfo] = useState({
+    name: FALLBACK_APP_NAME,
+    version: FALLBACK_APP_VERSION,
+  });
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([getName(), getVersion()])
+      .then(([name, version]) => {
+        if (!active) return;
+        setAppInfo({
+          name: name || FALLBACK_APP_NAME,
+          version: version || FALLBACK_APP_VERSION,
+        });
+      })
+      .catch(() => {
+        // Fallback metadata remains displayed outside the Tauri runtime.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const refreshDevices = useCallback(async () => {
     setDevicesLoading(true);
@@ -784,6 +813,51 @@ export default function SettingsPanel({
                 and modal dialogs so normal typing and control interaction are
                 not interrupted.
               </p>
+            </section>
+          )}
+
+          {tab === "about" && (
+            <section className="settings-section" aria-label="About My Music Player">
+              <div className="settings-about-header">
+                <img
+                  className="settings-about-icon"
+                  src={appIcon}
+                  alt={`${appInfo.name} icon`}
+                  width="52"
+                  height="52"
+                />
+                <div className="settings-about-heading">
+                  <h3 className="settings-about-title">{appInfo.name}</h3>
+                  <p className="settings-about-version">
+                    Version {appInfo.version}
+                  </p>
+                  <p className="settings-hint">
+                    Local lossless FLAC and WAV music player
+                  </p>
+                </div>
+              </div>
+
+              <div className="settings-info-block">
+                <h3>Application details</h3>
+                <dl className="settings-about-meta">
+                  <div>
+                    <dt>Identifier</dt>
+                    <dd>{APP_IDENTIFIER}</dd>
+                  </div>
+                  <div>
+                    <dt>Supported formats</dt>
+                    <dd>FLAC, WAV</dd>
+                  </div>
+                  <div>
+                    <dt>Storage &amp; privacy</dt>
+                    <dd>Local-first and offline; no online services</dd>
+                  </div>
+                  <div>
+                    <dt>Copyright</dt>
+                    <dd>Copyright © 2026</dd>
+                  </div>
+                </dl>
+              </div>
             </section>
           )}
 

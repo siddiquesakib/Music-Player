@@ -1,4 +1,5 @@
 import { memo } from "react";
+import appIcon from "../assets/app-icon.png";
 
 const NAV_ITEMS = [
   { key: "songs", label: "All Songs" },
@@ -18,7 +19,17 @@ function Sidebar({
 }) {
   return (
     <aside className="sidebar">
-      <div className="sidebar-brand">My Music Player</div>
+      <div className="sidebar-brand">
+        <img
+          className="sidebar-brand-icon"
+          src={appIcon}
+          alt=""
+          width="22"
+          height="22"
+          aria-hidden="true"
+        />
+        <span className="sidebar-brand-name">My Music Player</span>
+      </div>
       <nav className="sidebar-nav" aria-label="Library navigation">
         {NAV_ITEMS.map((item) => {
           const count = counts?.[item.key];

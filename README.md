@@ -1,4 +1,4 @@
-# Music Player
+# My Music Player
 
 A local-first desktop music player for FLAC and WAV libraries, built with React + Vite and Tauri 2 (Rust, Symphonia, CPAL, SQLite). It is designed for offline use: metadata, artwork, library data, playlists, settings, and lyrics stay on the local machine.
 

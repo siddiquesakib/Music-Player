@@ -60,6 +60,9 @@ const STALL_TIMEOUT: Duration = Duration::from_millis(2_000);
 const OUTPUT_RECOVERY_ATTEMPTS: u8 = 2;
 /// Backoff before each bounded recovery attempt.
 const OUTPUT_RECOVERY_BACKOFF_MS: [u64; OUTPUT_RECOVERY_ATTEMPTS as usize] = [80, 200];
+/// Minimum interval between checks for a reconnected preferred output device
+/// while playback is running on a fallback device.
+const PREFERRED_DEVICE_RECONNECT_INTERVAL: Duration = Duration::from_millis(1_500);
 /// Maximum time a player command waits for an engine reply before returning a
 /// timeout error and cancelling the command if it has not started yet.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -330,6 +333,7 @@ impl AudioEngine {
                     stall_watchdog: StallWatchdog::new(Instant::now()),
                     completion_gate: CompletionGate::default(),
                     shutdown_requested: false,
+                    last_device_reconnect_check: None,
                 };
                 run_monitored_engine(
                     thread_shared,
@@ -674,6 +678,46 @@ fn recovery_backoff(attempt: u8) -> Option<Duration> {
         .map(|ms| Duration::from_millis(*ms))
 }
 
+fn preferred_device_reconnect_due(
+    now: Instant,
+    last_check: Option<Instant>,
+    preferred_device_id: Option<&str>,
+    active_device_id: &str,
+    fallback_active: bool,
+    interval: Duration,
+) -> bool {
+    let Some(preferred) = preferred_device_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    if !fallback_active || preferred == active_device_id {
+        return false;
+    }
+    match last_check {
+        Some(last) => now.saturating_duration_since(last) >= interval,
+        None => true,
+    }
+}
+
+fn apply_output_switch_state(
+    state: &mut PlaybackState,
+    mode: RecoveryMode,
+    actual_frame: u64,
+    source_sample_rate: u32,
+    output_sample_rate: u32,
+    output_sample_format: String,
+) {
+    state.status = match mode {
+        RecoveryMode::ResumePlaying => PlaybackStatus::Playing,
+        RecoveryMode::StayPaused => PlaybackStatus::Paused,
+    };
+    state.position_ms = frames_to_ms(actual_frame, source_sample_rate);
+    state.output_sample_rate = Some(output_sample_rate);
+    state.output_sample_format = Some(output_sample_format);
+}
+
 /// Time to keep the stream alive after the final frames have been copied into
 /// callback buffers. The base delay matches the previous conservative drain;
 /// CPAL's reported playback latency is added (capped) so high-latency devices
@@ -843,6 +887,7 @@ struct Engine {
     stall_watchdog: StallWatchdog,
     completion_gate: CompletionGate,
     shutdown_requested: bool,
+    last_device_reconnect_check: Option<Instant>,
 }
 
 impl Engine {
@@ -995,28 +1040,51 @@ impl Engine {
         self.request_select_output_device(device_id)
     }
 
+    fn state_error(&self, error: AudioError) -> AudioError {
+        error.with_context(self.state.playback_id, self.state.state_revision)
+    }
+
     fn request_select_output_device(
         &mut self,
         device_id: Option<String>,
     ) -> Result<PlaybackState, AudioError> {
+        self.switch_output_device_to(device_id, true)
+    }
+
+    /// Switch output without tearing down the current stream until a complete
+    /// replacement stream/decoder/ring has been prepared and started. On
+    /// failure the previous stream is resumed and playback state is preserved.
+    fn switch_output_device_to(
+        &mut self,
+        device_id: Option<String>,
+        reset_reconnect_throttle: bool,
+    ) -> Result<PlaybackState, AudioError> {
         let previous = preferred_output_device_id();
         set_preferred_output_device_id(device_id);
-        let Some(active) = self.active.as_ref() else {
-            lock_diagnostics(&self.diagnostics).output_device_fallback = None;
-            return Ok(self.publish_state());
+        if reset_reconnect_throttle {
+            self.last_device_reconnect_check = None;
+        }
+
+        let (info, current_device_id) = match self.active.as_ref() {
+            Some(active) => (
+                active.decoder.info().clone(),
+                active.output.device_id.clone(),
+            ),
+            None => {
+                lock_diagnostics(&self.diagnostics).output_device_fallback = None;
+                return Ok(self.publish_state());
+            }
         };
-        let info = active.decoder.info().clone();
-        let current_device_id = active.output.device_id.clone();
+
         let prepared =
             match prepare_output(info.channels as u16, info.sample_rate, info.bits_per_sample) {
                 Ok(prepared) => prepared,
                 Err(err) => {
                     set_preferred_output_device_id(previous);
-                    return Err(err);
+                    return Err(self.state_error(err));
                 }
             };
-        // If the resolved device is the one already rendering audio, no stream
-        // rebuild is needed.
+        // If the resolved device is already rendering audio, no rebuild is needed.
         if prepared.device_id == current_device_id {
             {
                 let mut diagnostics = lock_diagnostics(&self.diagnostics);
@@ -1025,30 +1093,52 @@ impl Engine {
             return Ok(self.publish_state());
         }
 
-        let ActivePlayback {
-            mut decoder,
-            output: old_output,
-            seek_base,
-            ..
-        } = self.active.take().expect("checked active playback above");
-        let rendered = old_output.control.rendered_frames.load(Ordering::Acquire);
-        let mut resume_frame = seek_base.saturating_add(rendered);
-        if let Some(total) = info.total_frames {
-            resume_frame = resume_frame.min(total);
-        }
-        self.capture_output_diagnostics(&old_output);
-        drop(old_output);
-
+        // Build the candidate stream before touching the active stream so a
+        // configuration/build failure leaves current playback uninterrupted.
+        let candidate_output = match build_output_from_prepared(prepared, self.volume) {
+            Ok(output) => output,
+            Err(err) => {
+                set_preferred_output_device_id(previous);
+                return Err(self.state_error(err));
+            }
+        };
+        let path = match self.state.path.clone() {
+            Some(path) => path,
+            None => {
+                set_preferred_output_device_id(previous);
+                return Err(self.state_error(AudioError::no_active_track()));
+            }
+        };
         let mode = match self.state.status {
             PlaybackStatus::Playing => RecoveryMode::ResumePlaying,
             _ => RecoveryMode::StayPaused,
         };
-        let candidate = (|| -> Result<ActivePlayback, AudioError> {
-            let output = build_output_from_prepared(prepared, self.volume)?;
+
+        // Pause the current stream only after the replacement stream exists,
+        // then snapshot the audible frame position for the new decoder.
+        let resume_frame = {
+            let active = self.active.as_ref().expect("active playback checked above");
+            active.output.control.paused.store(true, Ordering::Release);
+            let rendered = active
+                .output
+                .control
+                .rendered_frames
+                .load(Ordering::Acquire);
+            let mut frame = active.seek_base.saturating_add(rendered);
+            if let Some(total) = info.total_frames {
+                frame = frame.min(total);
+            }
+            frame
+        };
+
+        let candidate = (|| -> Result<(ActivePlayback, u64), AudioError> {
+            // A fresh decoder keeps the current decoder/output untouched if
+            // opening, seeking, or prefilling the replacement fails.
+            let mut decoder = TrackDecoder::open(Path::new(&path))?;
             let actual_frame = decoder.seek(resume_frame)?;
             let mut candidate = ActivePlayback {
                 decoder,
-                output,
+                output: candidate_output,
                 seek_base: actual_frame,
                 pushed_frames: 0,
                 decoder_done: false,
@@ -1057,50 +1147,86 @@ impl Engine {
                 eof_since: None,
             };
             fill_buffer(&mut candidate)?;
-            Ok(candidate)
+            candidate
+                .output
+                .control
+                .paused
+                .store(matches!(mode, RecoveryMode::StayPaused), Ordering::Release);
+            candidate.output.play()?;
+            Ok((candidate, actual_frame))
         })();
-        let mut candidate = match candidate {
-            Ok(candidate) => candidate,
+        let (candidate, actual_frame) = match candidate {
+            Ok(value) => value,
             Err(err) => {
+                // The previous stream is still open and paused; resume it if
+                // it was playing so a failed device switch never stops audio.
+                if let Some(active) = self.active.as_ref() {
+                    if mode == RecoveryMode::ResumePlaying {
+                        active.output.control.paused.store(false, Ordering::Release);
+                    }
+                    self.stall_watchdog.reset(Instant::now());
+                }
                 set_preferred_output_device_id(previous);
-                return Err(self.abort_with_error(err, true));
+                return Err(self.state_error(err));
             }
         };
-        match mode {
-            RecoveryMode::ResumePlaying => {
-                candidate
-                    .output
-                    .control
-                    .paused
-                    .store(false, Ordering::Release);
-            }
-            RecoveryMode::StayPaused => {
-                candidate
-                    .output
-                    .control
-                    .paused
-                    .store(true, Ordering::Release);
-            }
-        }
-        if let Err(err) = candidate.output.play() {
-            set_preferred_output_device_id(previous);
-            return Err(self.abort_with_error(err, true));
-        }
 
+        if let Some(old_active) = self.active.take() {
+            self.capture_output_diagnostics(&old_active.output);
+            drop(old_active);
+        }
         let output_sample_rate = candidate.output.sample_rate;
         let output_sample_format = candidate.output.format_label().to_string();
         self.capture_output_diagnostics(&candidate.output);
         self.active = Some(candidate);
-        self.state.status = match mode {
-            RecoveryMode::ResumePlaying => PlaybackStatus::Playing,
-            RecoveryMode::StayPaused => PlaybackStatus::Paused,
-        };
-        self.state.position_ms = frames_to_ms(resume_frame, info.sample_rate);
-        self.state.output_sample_rate = Some(output_sample_rate);
-        self.state.output_sample_format = Some(output_sample_format);
+        apply_output_switch_state(
+            &mut self.state,
+            mode,
+            actual_frame,
+            info.sample_rate,
+            output_sample_rate,
+            output_sample_format,
+        );
+        self.last_device_reconnect_check = None;
         self.last_position_emit = Instant::now();
         self.stall_watchdog.reset(Instant::now());
         Ok(self.publish_state())
+    }
+
+    /// If playback fell back to the system default because the preferred device
+    /// was missing, periodically probe for that device and switch back safely
+    /// once it reconnects. Failed probes keep the fallback stream running.
+    fn maybe_reconnect_preferred_output(&mut self) {
+        let preferred = preferred_output_device_id();
+        let (active_device_id, fallback_active) = match self.active.as_ref() {
+            Some(active) => (
+                active.output.device_id.clone(),
+                active.output.fallback_reason.is_some(),
+            ),
+            None => {
+                self.last_device_reconnect_check = None;
+                return;
+            }
+        };
+        let now = Instant::now();
+        if !preferred_device_reconnect_due(
+            now,
+            self.last_device_reconnect_check,
+            preferred.as_deref(),
+            &active_device_id,
+            fallback_active,
+            PREFERRED_DEVICE_RECONNECT_INTERVAL,
+        ) {
+            return;
+        }
+        self.last_device_reconnect_check = Some(now);
+        let Some(preferred_id) = preferred else {
+            return;
+        };
+        if !output_device_exists(&preferred_id) {
+            return;
+        }
+        let _ = self.switch_output_device_to(Some(preferred_id), false);
     }
 
     fn stop_playback(&mut self) -> PlaybackState {
@@ -1122,6 +1248,7 @@ impl Engine {
             self.recover_or_abort(error, true);
             return;
         }
+        self.maybe_reconnect_preferred_output();
         if let Some(active) = self.active.as_ref() {
             self.capture_output_diagnostics(&active.output);
         }
@@ -1140,6 +1267,7 @@ impl Engine {
             self.recover_or_abort(error, true);
             return;
         }
+        self.maybe_reconnect_preferred_output();
 
         let (callbacks, rendered) = match self.active.as_ref() {
             Some(active) => (
@@ -1596,7 +1724,9 @@ impl Engine {
             return;
         }
         let Some(active) = self.active.as_ref() else {
-            self.state.status = PlaybackStatus::Stopped;
+            // No output stream remains: clear stale track metadata instead of
+            // publishing a stopped state that still points at the old track.
+            self.reset_state();
             return;
         };
         active.output.control.paused.store(false, Ordering::Release);
@@ -2093,6 +2223,7 @@ mod tests {
             stall_watchdog: StallWatchdog::new(Instant::now()),
             completion_gate: CompletionGate::default(),
             shutdown_requested: false,
+            last_device_reconnect_check: None,
         }
     }
 
@@ -2656,5 +2787,132 @@ mod tests {
             error.message,
             "The selected audio output device is not available."
         );
+    }
+
+    #[test]
+    fn preferred_device_reconnect_waits_for_fallback_and_interval() {
+        let now = Instant::now();
+        let interval = Duration::from_millis(1_500);
+
+        assert!(!preferred_device_reconnect_due(
+            now, None, None, "default", true, interval,
+        ));
+        assert!(!preferred_device_reconnect_due(
+            now,
+            None,
+            Some("preferred"),
+            "preferred",
+            true,
+            interval,
+        ));
+        assert!(!preferred_device_reconnect_due(
+            now,
+            None,
+            Some("preferred"),
+            "default",
+            false,
+            interval,
+        ));
+        assert!(preferred_device_reconnect_due(
+            now,
+            None,
+            Some("preferred"),
+            "default",
+            true,
+            interval,
+        ));
+        assert!(!preferred_device_reconnect_due(
+            now,
+            Some(now),
+            Some("preferred"),
+            "default",
+            true,
+            interval,
+        ));
+        assert!(preferred_device_reconnect_due(
+            now + interval,
+            Some(now),
+            Some("preferred"),
+            "default",
+            true,
+            interval,
+        ));
+    }
+
+    #[test]
+    fn output_switch_state_preserves_playback_identity() {
+        let mut state = PlaybackState {
+            status: PlaybackStatus::Playing,
+            playback_id: 42,
+            state_revision: 9,
+            path: Some("/music/track.flac".to_string()),
+            duration_ms: Some(180_000),
+            position_ms: 1_000,
+            sample_rate: Some(44_100),
+            bits_per_sample: Some(24),
+            channels: Some(2),
+            output_sample_rate: Some(44_100),
+            output_sample_format: Some("i32".to_string()),
+            volume: 73,
+        };
+        apply_output_switch_state(
+            &mut state,
+            RecoveryMode::StayPaused,
+            88_200,
+            44_100,
+            48_000,
+            "f32".to_string(),
+        );
+        assert_eq!(state.status, PlaybackStatus::Paused);
+        assert_eq!(state.playback_id, 42);
+        assert_eq!(state.state_revision, 9);
+        assert_eq!(state.path.as_deref(), Some("/music/track.flac"));
+        assert_eq!(state.duration_ms, Some(180_000));
+        assert_eq!(state.position_ms, 2_000);
+        assert_eq!(state.sample_rate, Some(44_100));
+        assert_eq!(state.bits_per_sample, Some(24));
+        assert_eq!(state.channels, Some(2));
+        assert_eq!(state.output_sample_rate, Some(48_000));
+        assert_eq!(state.output_sample_format.as_deref(), Some("f32"));
+        assert_eq!(state.volume, 73);
+    }
+
+    #[test]
+    fn resume_without_active_stream_resets_stale_track_state() {
+        let (_tx, rx) = mpsc::channel();
+        let emitter = Arc::new(RecordingEmitter::default());
+        let paused = PlaybackState {
+            status: PlaybackStatus::Paused,
+            playback_id: 12,
+            state_revision: 4,
+            path: Some("/music/missing.flac".to_string()),
+            duration_ms: Some(60_000),
+            position_ms: 12_000,
+            sample_rate: Some(44_100),
+            bits_per_sample: Some(16),
+            channels: Some(2),
+            output_sample_rate: Some(44_100),
+            output_sample_format: Some("i16".to_string()),
+            volume: 65,
+        };
+        let shared = Arc::new(Mutex::new(paused.clone()));
+        let diagnostics = Arc::new(Mutex::new(PlaybackDiagnostics::default()));
+        let mut engine = test_engine(
+            rx,
+            Arc::clone(&shared),
+            diagnostics,
+            emitter,
+            paused,
+            65,
+            12,
+            4,
+        );
+
+        engine.resume();
+        assert_eq!(engine.state.status, PlaybackStatus::Stopped);
+        assert_eq!(engine.state.playback_id, 0);
+        assert_eq!(engine.state.path, None);
+        assert_eq!(engine.state.position_ms, 0);
+        assert_eq!(engine.state.volume, 65);
     }
 }
