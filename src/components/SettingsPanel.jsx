@@ -2,7 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatSyncOffset, lyricsSourceIndicator } from "../lyricsUtils";
 import { KEYBOARD_SHORTCUT_GROUPS } from "../keyboardShortcuts";
-import { LYRICS_PRIORITY, LYRICS_SYNC_STEP_OPTIONS } from "../settingsUtils";
+import {
+  DEFAULT_UI_SCALE,
+  LYRICS_PRIORITY,
+  LYRICS_SYNC_STEP_OPTIONS,
+  UI_SCALE_OPTIONS,
+} from "../settingsUtils";
 import { trackTitle } from "../trackFormat";
 
 const TABS = [
@@ -582,11 +587,12 @@ export default function SettingsPanel({
                   </button>
                 </div>
                 <p className="settings-hint">
-                  Read-only check of whether indexed audio files are still
-                  readable. It never changes the library or deletes tracks. If
-                  files are missing, reconnect or restore the folder path and
-                  rescan. Rescanning preserves entries when a folder is
-                  temporarily unavailable.
+                  Read-only check of active-library audio files. It never
+                  changes the library or deletes tracks. Tracks from removed
+                  folders remain preserved as offline playlist records and are
+                  not included in this active check. If files are missing,
+                  reconnect or restore the folder path and rescan. Rescanning
+                  preserves entries when a folder is temporarily unavailable.
                 </p>
                 {fileStatusError ? (
                   <p className="settings-error" role="alert">
@@ -673,6 +679,46 @@ export default function SettingsPanel({
 
           {tab === "appearance" && (
             <section className="settings-section" aria-label="Appearance settings">
+              <div className="settings-field">
+                <label htmlFor="settings-ui-scale">Interface scale</label>
+                <div className="settings-scale-row">
+                  <select
+                    id="settings-ui-scale"
+                    className="settings-select"
+                    value={String(settings.uiScale ?? DEFAULT_UI_SCALE)}
+                    onChange={(event) =>
+                      handleToggleSetting("ui_scale", Number(event.target.value))
+                    }
+                    disabled={savingKey === "ui_scale"}
+                  >
+                    {UI_SCALE_OPTIONS.map((scale) => (
+                      <option key={scale} value={scale}>
+                        {scale}%{scale === DEFAULT_UI_SCALE ? " (Default)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="settings-small-button"
+                    onClick={() =>
+                      handleToggleSetting("ui_scale", DEFAULT_UI_SCALE)
+                    }
+                    disabled={
+                      savingKey === "ui_scale" ||
+                      Number(settings.uiScale ?? DEFAULT_UI_SCALE) ===
+                        DEFAULT_UI_SCALE
+                    }
+                  >
+                    Reset to 100%
+                  </button>
+                </div>
+                <p className="settings-hint">
+                  Scales the entire interface — text, icons, controls, dialogs,
+                  spacing, and layout — using the Tauri webview zoom. Supported
+                  range is 85%–125%; default is 100%.
+                </p>
+              </div>
+
               <div className="settings-field">
                 <label htmlFor="settings-track-density">Library track density</label>
                 <select

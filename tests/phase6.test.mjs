@@ -156,11 +156,14 @@ test("app settings helpers validate values and map to backend keys", () => {
       lyricsSyncStepMs: 500,
       lyricsFontSize: "large",
       trackDensity: "compact",
+      uiScale: 100,
     },
   );
   assert.equal(normalizeAppSettings({ lyricsSyncStepMs: 123 }).lyricsSyncStepMs, 100);
   assert.equal(normalizeAppSettings({ lyricsFontSize: "huge" }).lyricsFontSize, "normal");
   assert.equal(normalizeAppSettings({ trackDensity: "tiny" }).trackDensity, "comfortable");
+  assert.equal(normalizeAppSettings({ uiScale: 120 }).uiScale, 120);
+  assert.equal(normalizeAppSettings({ uiScale: 333 }).uiScale, 100);
 
   assert.equal(settingCommandValue("lyrics_auto_scroll", false), "0");
   assert.equal(settingCommandValue("lyrics_show_source", true), "1");
