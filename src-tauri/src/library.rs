@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -28,7 +28,9 @@ pub const EVENT_SCAN_PROGRESS: &str = "library://scan-progress";
 pub const DATABASE_FILE_NAME: &str = "library.sqlite3";
 
 /// Current `PRAGMA user_version` of the library database schema.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+/// Schema version that introduced playlists, queue state and settings.
+const SCHEMA_V3: i64 = 3;
 /// Maximum allowed playlist name length (characters).
 const MAX_PLAYLIST_NAME_CHARS: usize = 80;
 /// SQL selecting playlist summaries; append a WHERE/ORDER clause as needed.
@@ -123,6 +125,50 @@ pub struct TrackLyricsContext {
     pub album: Option<String>,
 }
 
+/// User-created or user-imported local lyrics stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserLyricsRecord {
+    pub synchronized: bool,
+    pub text: String,
+    pub source_file_name: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Combined track lyrics inputs fetched with one SQLite connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackLyricsSourceData {
+    pub track_id: i64,
+    pub context: TrackLyricsContext,
+    pub user_lyrics: Option<UserLyricsRecord>,
+    pub sync_offset_ms: i64,
+}
+
+/// Focused application preferences persisted in `player_settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub lyrics_auto_scroll: bool,
+    pub lyrics_show_source: bool,
+    pub output_device_id: Option<String>,
+    pub lyrics_sync_step_ms: i64,
+    pub lyrics_font_size: String,
+    pub track_density: String,
+}
+
+const MAX_USER_LYRICS_CHARS: usize = 200_000;
+const MAX_LYRICS_SYNC_OFFSET_MS: i64 = 600_000;
+const DEFAULT_LYRICS_SYNC_STEP_MS: i64 = 100;
+const LYRICS_SYNC_STEPS_MS: &[i64] = &[500, 1000, 250, 100, 50];
+const APP_SETTING_KEYS: &[&str] = &[
+    "lyrics_auto_scroll",
+    "lyrics_show_source",
+    "output_device_id",
+    "lyrics_sync_step_ms",
+    "track_density",
+    "lyrics_font_size",
+];
+
 /// One file or directory that was skipped while scanning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,6 +200,16 @@ pub struct ScanReport {
     /// Unreadable entries and unsupported files (capped at 200 entries; see
     /// `skipped_count` for the exact total).
     pub skipped_files: Vec<ScanIssue>,
+}
+
+/// Read-only availability summary for indexed library tracks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryFileStatus {
+    pub total: usize,
+    pub available: usize,
+    pub missing: usize,
+    pub missing_files: Vec<String>,
 }
 
 /// A persisted user playlist and its summary information.
@@ -332,7 +388,7 @@ impl Library {
         Self::open(db_path)
     }
 
-    fn open(db_path: PathBuf) -> Result<Self, String> {
+    pub(crate) fn open(db_path: PathBuf) -> Result<Self, String> {
         let artwork_dir = db_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -362,6 +418,335 @@ impl Library {
         Ok(library)
     }
 
+    pub fn data_dir(&self) -> &Path {
+        self.db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    pub fn artwork_dir(&self) -> &Path {
+        &self.artwork_dir
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scanning.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn database_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn library_file_status(&self) -> Result<LibraryFileStatus, String> {
+        let conn = self.connect()?;
+        let mut statement = conn
+            .prepare("SELECT path, file_name FROM tracks ORDER BY file_name COLLATE NOCASE, id")
+            .map_err(db_err)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?;
+        let mut total = 0usize;
+        let mut available = 0usize;
+        let mut missing_files = Vec::new();
+        for row in rows {
+            let (path, file_name) = row.map_err(db_err)?;
+            total += 1;
+            let is_available = fs::metadata(&path)
+                .map(|meta| meta.is_file() && meta.len() > 0)
+                .unwrap_or(false)
+                && fs::File::open(&path).is_ok();
+            if is_available {
+                available += 1;
+            } else if missing_files.len() < 100 {
+                missing_files.push(file_name);
+            }
+        }
+        Ok(LibraryFileStatus {
+            total,
+            available,
+            missing: total.saturating_sub(available),
+            missing_files,
+        })
+    }
+
+    /// Create a consistent SQLite snapshot while write operations are blocked.
+    pub fn create_database_snapshot(&self, destination: &Path) -> Result<(), String> {
+        if self.is_scanning() {
+            return Err(
+                "cannot create a consistent backup while a library scan is in progress".to_string(),
+            );
+        }
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        if self.is_scanning() {
+            return Err(
+                "cannot create a consistent backup while a library scan is in progress".to_string(),
+            );
+        }
+        let conn = self.connect()?;
+        let checkpoint: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(db_err)?;
+        if checkpoint.0 != 0 {
+            return Err(
+                "cannot create a consistent backup while the library database is busy".to_string(),
+            );
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create backup directory: {err}"))?;
+        }
+        fs::copy(&self.db_path, destination)
+            .map_err(|err| format!("cannot create database snapshot: {err}"))?;
+        let file = fs::File::open(destination)
+            .map_err(|err| format!("cannot verify database snapshot: {err}"))?;
+        file.sync_all()
+            .map_err(|err| format!("cannot flush database snapshot: {err}"))?;
+        Ok(())
+    }
+
+    pub fn validate_restorable_database(path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Err("backup database file is missing".to_string());
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|err| format!("cannot open backup database: {err}"))?;
+        conn.busy_timeout(Duration::from_secs(5)).map_err(db_err)?;
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(db_err)?;
+        if integrity != "ok" {
+            return Err(format!(
+                "backup database failed integrity check: {integrity}"
+            ));
+        }
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(db_err)?;
+        if version != SCHEMA_VERSION {
+            return Err(format!(
+                "backup database schema version {version} is not supported (expected {SCHEMA_VERSION})"
+            ));
+        }
+        for table in [
+            "folders",
+            "tracks",
+            "folder_tracks",
+            "playlists",
+            "playlist_tracks",
+            "queue_entries",
+            "player_settings",
+            "user_lyrics",
+            "lyrics_sync_offsets",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if !exists {
+                return Err(format!("backup database is missing table {table}"));
+            }
+        }
+        let mut fk_statement = conn.prepare("PRAGMA foreign_key_check").map_err(db_err)?;
+        let mut fk_rows = fk_statement.query([]).map_err(db_err)?;
+        if let Some(row) = fk_rows.next().map_err(db_err)? {
+            let table: String = row.get(0).unwrap_or_default();
+            return Err(format!(
+                "backup database failed foreign key check (table {table})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically replace the current database and managed artwork directory
+    /// from pre-validated staging paths. Music files are never touched.
+    pub fn apply_backup_restore(
+        &self,
+        staged_database: &Path,
+        staged_artwork: &Path,
+    ) -> Result<(), String> {
+        self.apply_backup_restore_with_hook(staged_database, staged_artwork, |_| Ok(()))
+    }
+
+    fn apply_backup_restore_with_hook<F>(
+        &self,
+        staged_database: &Path,
+        staged_artwork: &Path,
+        mut hook: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str) -> Result<(), String>,
+    {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        if self.is_scanning() {
+            return Err("cannot restore while a library scan is in progress".to_string());
+        }
+        Self::validate_restorable_database(staged_database)?;
+        if !staged_artwork.is_dir() {
+            return Err("staged artwork directory is missing".to_string());
+        }
+        let unique = format!("{}-{}", std::process::id(), unix_time_ms());
+        if let Some(parent) = self.db_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot prepare data directory: {err}"))?;
+        }
+
+        // Checkpoint the current database and fail before touching live files
+        // if another connection is holding a transaction.
+        {
+            let conn = self.connect()?;
+            let checkpoint: (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(db_err)?;
+            if checkpoint.0 != 0 {
+                return Err("cannot restore while the library database is busy".to_string());
+            }
+        }
+        for suffix in ["-wal", "-shm"] {
+            let mut path = self.db_path.as_os_str().to_os_string();
+            path.push(suffix);
+            let path = PathBuf::from(path);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!("cannot clear database journal for restore: {err}"));
+                }
+            }
+        }
+
+        let temp_db = self
+            .db_path
+            .with_file_name(format!("{}.restore-{unique}.tmp", DATABASE_FILE_NAME));
+        let old_db = self.db_path.with_file_name(format!(
+            "{}.restore-previous-{unique}.tmp",
+            DATABASE_FILE_NAME
+        ));
+        let old_artwork = self
+            .artwork_dir
+            .with_file_name(format!("{ARTWORK_DIR_NAME}.restore-previous-{unique}"));
+        let had_artwork = self.artwork_dir.exists();
+
+        if let Err(err) = fs::copy(staged_database, &temp_db) {
+            return Err(format!("cannot stage backup database: {err}"));
+        }
+        if let Err(err) = fs::File::open(&temp_db).and_then(|file| file.sync_all()) {
+            let _ = fs::remove_file(&temp_db);
+            return Err(format!("cannot flush staged backup database: {err}"));
+        }
+        if let Err(err) = fs::copy(&self.db_path, &old_db) {
+            let _ = fs::remove_file(&temp_db);
+            return Err(format!(
+                "cannot copy current database for rollback protection: {err}"
+            ));
+        }
+        if let Err(err) = fs::File::open(&old_db).and_then(|file| file.sync_all()) {
+            let _ = fs::remove_file(&temp_db);
+            let _ = fs::remove_file(&old_db);
+            return Err(format!("cannot flush rollback database snapshot: {err}"));
+        }
+
+        if had_artwork {
+            if let Err(err) = fs::rename(&self.artwork_dir, &old_artwork) {
+                let _ = fs::remove_file(&temp_db);
+                let _ = fs::remove_file(&old_db);
+                return Err(format!("cannot stage current artwork for rollback: {err}"));
+            }
+        }
+        if let Err(err) = fs::rename(staged_artwork, &self.artwork_dir) {
+            if had_artwork {
+                let _ = fs::rename(&old_artwork, &self.artwork_dir);
+            }
+            let _ = fs::remove_file(&temp_db);
+            let _ = fs::remove_file(&old_db);
+            return Err(format!("cannot install restored artwork: {err}"));
+        }
+
+        if let Err(err) = hook("before-replace-database") {
+            let rollback = self.rollback_restore_artwork(&old_artwork, had_artwork);
+            let _ = fs::remove_file(&temp_db);
+            let _ = fs::remove_file(&old_db);
+            return Err(restore_rollback_message(
+                format!("restore aborted before database replacement: {err}"),
+                rollback,
+            ));
+        }
+
+        if let Err(err) = fs::rename(&temp_db, &self.db_path) {
+            let rollback = self.rollback_restore_artwork(&old_artwork, had_artwork);
+            let _ = fs::remove_file(&temp_db);
+            let _ = fs::remove_file(&old_db);
+            return Err(restore_rollback_message(
+                format!("cannot replace library database: {err}"),
+                rollback,
+            ));
+        }
+
+        if let Err(err) = hook("after-replace-database") {
+            let db_rollback = fs::rename(&old_db, &self.db_path)
+                .map_err(|err| format!("cannot restore previous database: {err}"));
+            if db_rollback.is_ok() {
+                for suffix in ["-wal", "-shm"] {
+                    let mut path = self.db_path.as_os_str().to_os_string();
+                    path.push(suffix);
+                    let _ = fs::remove_file(PathBuf::from(path));
+                }
+            }
+            let art_rollback = self.rollback_restore_artwork(&old_artwork, had_artwork);
+            let _ = fs::remove_file(&temp_db);
+            let rollback = match (db_rollback, art_rollback) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(db_err), Ok(())) => Err(db_err),
+                (Ok(()), Err(art_err)) => Err(art_err),
+                (Err(db_err), Err(art_err)) => Err(format!("{db_err}; {art_err}")),
+            };
+            return Err(restore_rollback_message(
+                format!("restore failed after database replacement: {err}"),
+                rollback,
+            ));
+        }
+
+        let _ = fs::remove_file(&old_db);
+        let _ = fs::remove_file(&temp_db);
+        if had_artwork {
+            let _ = fs::remove_dir_all(&old_artwork);
+        }
+        Ok(())
+    }
+
+    fn rollback_restore_artwork(
+        &self,
+        old_artwork: &Path,
+        had_artwork: bool,
+    ) -> Result<(), String> {
+        if self.artwork_dir.exists() {
+            fs::remove_dir_all(&self.artwork_dir).map_err(|err| {
+                format!("cannot remove newly installed artwork during rollback: {err}")
+            })?;
+        }
+        if had_artwork {
+            fs::rename(old_artwork, &self.artwork_dir)
+                .map_err(|err| format!("cannot restore previous artwork: {err}"))?;
+        }
+        Ok(())
+    }
+
     fn connect(&self) -> Result<Connection, String> {
         let conn = Connection::open(&self.db_path).map_err(|err| {
             format!(
@@ -380,11 +765,15 @@ impl Library {
     /// folders, tracks, IDs and folder-track links are preserved.
     fn init_schema(&self) -> Result<(), String> {
         let mut conn = self.connect()?;
-        conn.execute_batch("PRAGMA journal_mode = WAL;")
-            .map_err(db_err)?;
-
         let mut version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(db_err)?;
+        if version > SCHEMA_VERSION {
+            return Err(format!(
+                "library database schema version {version} is newer than this version supports ({SCHEMA_VERSION}); refusing to modify it"
+            ));
+        }
+        conn.execute_batch("PRAGMA journal_mode = WAL;")
             .map_err(db_err)?;
 
         if version < 1 {
@@ -435,7 +824,7 @@ impl Library {
             version = 2;
         }
 
-        if version < SCHEMA_VERSION {
+        if version < SCHEMA_V3 {
             let tx = conn.transaction().map_err(db_err)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS playlists (
@@ -466,6 +855,29 @@ impl Library {
                  CREATE TABLE IF NOT EXISTS player_settings (
                      key TEXT PRIMARY KEY,
                      value TEXT NOT NULL
+                 );",
+            )
+            .map_err(|err| format!("cannot migrate library database: {err}"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_V3)
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            version = SCHEMA_V3;
+        }
+
+        if version < SCHEMA_VERSION {
+            let tx = conn.transaction().map_err(db_err)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS user_lyrics (
+                     track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                     synchronized INTEGER NOT NULL,
+                     text TEXT NOT NULL,
+                     source_file_name TEXT,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS lyrics_sync_offsets (
+                     track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                     offset_ms INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
                  );",
             )
             .map_err(|err| format!("cannot migrate library database: {err}"))?;
@@ -674,8 +1086,12 @@ impl Library {
 
             let scanned = self.scan_folder(folder, &mut progress, &mut report, &mut emit, &cache);
 
-            if self.replace_folder_tracks(folder.id, &scanned)? {
-                progress.tracks_indexed += scanned.len() as u64;
+            // An inaccessible folder root (moved folder, disconnected storage,
+            // permission failure) must never prune existing library entries.
+            if let Some(scanned) = scanned {
+                if self.replace_folder_tracks(folder.id, &scanned)? {
+                    progress.tracks_indexed += scanned.len() as u64;
+                }
             }
             progress.folders_scanned += 1;
             emit(&progress, true);
@@ -699,7 +1115,7 @@ impl Library {
         report: &mut ScanReport,
         emit: &mut F,
         cache: &HashMap<String, CachedTrack>,
-    ) -> Vec<ScannedTrack>
+    ) -> Option<Vec<ScannedTrack>>
     where
         F: FnMut(&ScanProgress, bool),
     {
@@ -710,6 +1126,15 @@ impl Library {
 
         match fs::canonicalize(&root) {
             Ok(canonical) => {
+                if let Err(err) = fs::read_dir(&root) {
+                    progress.skipped_count += 1;
+                    record_skipped(
+                        &mut report.skipped_files,
+                        folder.path.clone(),
+                        format!("cannot read music folder (existing entries preserved): {err}"),
+                    );
+                    return None;
+                }
                 visited_dirs.insert(canonical);
                 stack.push(root);
             }
@@ -718,8 +1143,9 @@ impl Library {
                 record_skipped(
                     &mut report.skipped_files,
                     folder.path.clone(),
-                    format!("cannot open folder: {err}"),
+                    format!("cannot open music folder (existing entries preserved): {err}"),
                 );
+                return None;
             }
         }
 
@@ -839,7 +1265,7 @@ impl Library {
             }
         }
 
-        scanned
+        Some(scanned)
     }
 
     /// Replace the tracks linked to `folder_id` inside one transaction, upsert
@@ -1326,6 +1752,7 @@ impl Library {
         .map_err(db_err)
     }
 
+    #[allow(dead_code)]
     pub fn get_track_lyrics_context(
         &self,
         track_id: i64,
@@ -1348,6 +1775,43 @@ impl Library {
         )
         .optional()
         .map_err(db_err)
+    }
+
+    pub fn get_track_lyrics_source_data(
+        &self,
+        track_id: i64,
+    ) -> Result<Option<TrackLyricsSourceData>, String> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT t.path, t.format, t.file_name, t.title, t.artist, t.album,
+                    u.synchronized, u.text, u.source_file_name, u.updated_at, o.offset_ms, t.id
+               FROM tracks t
+               LEFT JOIN user_lyrics u ON u.track_id = t.id
+               LEFT JOIN lyrics_sync_offsets o ON o.track_id = t.id
+              WHERE t.id = ?1",
+            params![track_id],
+            lyrics_source_from_row,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn get_all_track_lyrics_source_data(&self) -> Result<Vec<TrackLyricsSourceData>, String> {
+        let conn = self.connect()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT t.path, t.format, t.file_name, t.title, t.artist, t.album,
+                        u.synchronized, u.text, u.source_file_name, u.updated_at, o.offset_ms, t.id
+                   FROM tracks t
+                   LEFT JOIN user_lyrics u ON u.track_id = t.id
+                   LEFT JOIN lyrics_sync_offsets o ON o.track_id = t.id
+                  ORDER BY t.id",
+            )
+            .map_err(db_err)?;
+        let rows = statement
+            .query_map([], lyrics_source_from_row)
+            .map_err(db_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
     }
 
     /// Whether a library track exists and its audio file can currently be
@@ -1385,6 +1849,215 @@ impl Library {
             .map_err(|_| "library database lock poisoned".to_string())?;
         let conn = self.connect()?;
         set_setting(&conn, "player_volume", &volume.min(100).to_string())?;
+        Ok(())
+    }
+
+    /// User-managed local lyrics override for one library track.
+    pub fn get_user_lyrics(&self, track_id: i64) -> Result<Option<UserLyricsRecord>, String> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT synchronized, text, source_file_name, updated_at
+               FROM user_lyrics WHERE track_id = ?1",
+            params![track_id],
+            |row| {
+                Ok(UserLyricsRecord {
+                    synchronized: row.get::<_, i64>(0)? != 0,
+                    text: row.get(1)?,
+                    source_file_name: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn save_user_lyrics(
+        &self,
+        track_id: i64,
+        text: &str,
+        synchronized: bool,
+        source_file_name: Option<&str>,
+    ) -> Result<(), String> {
+        if text.trim().is_empty() || text.chars().count() > MAX_USER_LYRICS_CHARS {
+            return Err(format!(
+                "lyrics text must be 1..={MAX_USER_LYRICS_CHARS} characters"
+            ));
+        }
+        if text.contains('\0') {
+            return Err("lyrics text contains invalid characters".to_string());
+        }
+        let file_name = source_file_name
+            .map(Path::new)
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        let conn = self.connect()?;
+        let now = unix_time_ms();
+        conn.execute(
+            "INSERT INTO user_lyrics (track_id, synchronized, text, source_file_name, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(track_id) DO UPDATE SET
+                 synchronized = excluded.synchronized,
+                 text = excluded.text,
+                 source_file_name = excluded.source_file_name,
+                 updated_at = excluded.updated_at",
+            params![track_id, i64::from(synchronized), text, file_name, now],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn delete_user_lyrics(&self, track_id: i64) -> Result<(), String> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        let conn = self.connect()?;
+        conn.execute(
+            "DELETE FROM user_lyrics WHERE track_id = ?1",
+            params![track_id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Per-track manual sync adjustment in milliseconds (0 when unset).
+    #[allow(dead_code)]
+    pub fn get_lyrics_sync_offset(&self, track_id: i64) -> Result<i64, String> {
+        let conn = self.connect()?;
+        let value = conn
+            .query_row(
+                "SELECT offset_ms FROM lyrics_sync_offsets WHERE track_id = ?1",
+                params![track_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(value
+            .unwrap_or(0)
+            .clamp(-MAX_LYRICS_SYNC_OFFSET_MS, MAX_LYRICS_SYNC_OFFSET_MS))
+    }
+
+    pub fn save_lyrics_sync_offset(&self, track_id: i64, offset_ms: i64) -> Result<(), String> {
+        let offset = offset_ms.clamp(-MAX_LYRICS_SYNC_OFFSET_MS, MAX_LYRICS_SYNC_OFFSET_MS);
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        let conn = self.connect()?;
+        if offset == 0 {
+            conn.execute(
+                "DELETE FROM lyrics_sync_offsets WHERE track_id = ?1",
+                params![track_id],
+            )
+            .map_err(db_err)?;
+        } else {
+            let now = unix_time_ms();
+            conn.execute(
+                "INSERT INTO lyrics_sync_offsets (track_id, offset_ms, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                     offset_ms = excluded.offset_ms,
+                     updated_at = excluded.updated_at",
+                params![track_id, offset, now],
+            )
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// Focused application preferences stored in `player_settings`.
+    pub fn get_app_settings(&self) -> Result<AppSettings, String> {
+        let conn = self.connect()?;
+        let auto_scroll =
+            parse_bool_setting(get_setting(&conn, "lyrics_auto_scroll")?.as_deref(), true);
+        let show_source =
+            parse_bool_setting(get_setting(&conn, "lyrics_show_source")?.as_deref(), true);
+        let output_device_id = get_setting(&conn, "output_device_id")?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let sync_step = get_setting(&conn, "lyrics_sync_step_ms")?
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .filter(|value| LYRICS_SYNC_STEPS_MS.contains(value))
+            .unwrap_or(DEFAULT_LYRICS_SYNC_STEP_MS);
+        let font_size = match get_setting(&conn, "lyrics_font_size")?.as_deref() {
+            Some("large") => "large",
+            _ => "normal",
+        }
+        .to_string();
+        let track_density = match get_setting(&conn, "track_density")?.as_deref() {
+            Some("compact") => "compact",
+            _ => "comfortable",
+        }
+        .to_string();
+        Ok(AppSettings {
+            lyrics_auto_scroll: auto_scroll,
+            lyrics_show_source: show_source,
+            output_device_id,
+            lyrics_sync_step_ms: sync_step,
+            lyrics_font_size: font_size,
+            track_density,
+        })
+    }
+
+    pub fn save_app_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        if !APP_SETTING_KEYS.contains(&key) {
+            return Err(format!("unsupported setting key: {key}"));
+        }
+        let normalized = match key {
+            "output_device_id" => value.trim().to_string(),
+            "lyrics_auto_scroll" | "lyrics_show_source" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty()
+                    && trimmed != "0"
+                    && trimmed != "1"
+                    && !trimmed.eq_ignore_ascii_case("true")
+                    && !trimmed.eq_ignore_ascii_case("false")
+                {
+                    return Err(format!("invalid boolean setting value for {key}: {value}"));
+                }
+                if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                }
+            }
+            "lyrics_sync_step_ms" => {
+                let parsed = value
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| "lyrics_sync_step_ms must be an integer".to_string())?;
+                if !LYRICS_SYNC_STEPS_MS.contains(&parsed) {
+                    return Err(format!(
+                        "lyrics_sync_step_ms must be one of 50, 100, 250, 500, or 1000"
+                    ));
+                }
+                parsed.to_string()
+            }
+            "lyrics_font_size" => match value.trim() {
+                "normal" | "large" => value.trim().to_string(),
+                _ => return Err("lyrics_font_size must be normal or large".to_string()),
+            },
+            "track_density" => match value.trim() {
+                "comfortable" | "compact" => value.trim().to_string(),
+                _ => {
+                    return Err("track_density must be comfortable or compact".to_string());
+                }
+            },
+            _ => return Err(format!("unsupported setting key: {key}")),
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "write_lock poisoned".to_string())?;
+        let conn = self.connect()?;
+        set_setting(&conn, key, &normalized)?;
         Ok(())
     }
 
@@ -1723,6 +2396,16 @@ fn validate_playlist_name(raw_name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+fn parse_bool_setting(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        Some(value) if value.eq_ignore_ascii_case("true") => true,
+        Some(value) if value.eq_ignore_ascii_case("false") => false,
+        _ => default,
+    }
+}
+
 fn normalize_repeat_mode(raw: &str) -> &'static str {
     match raw.trim() {
         "one" => "one",
@@ -1972,8 +2655,47 @@ fn unix_time_ms() -> i64 {
     system_time_to_ms(SystemTime::now()).unwrap_or(0)
 }
 
+fn lyrics_source_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackLyricsSourceData> {
+    let synchronized = row.get::<_, Option<i64>>(6)?;
+    let text = row.get::<_, Option<String>>(7)?;
+    let user_lyrics = match (synchronized, text) {
+        (Some(synchronized), Some(text)) => Some(UserLyricsRecord {
+            synchronized: synchronized != 0,
+            text,
+            source_file_name: row.get(8)?,
+            updated_at: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
+        }),
+        _ => None,
+    };
+    Ok(TrackLyricsSourceData {
+        track_id: row.get(11)?,
+        context: TrackLyricsContext {
+            path: row.get(0)?,
+            format: row.get(1)?,
+            file_name: row.get(2)?,
+            title: row.get(3)?,
+            artist: row.get(4)?,
+            album: row.get(5)?,
+        },
+        user_lyrics,
+        sync_offset_ms: row
+            .get::<_, Option<i64>>(10)?
+            .unwrap_or(0)
+            .clamp(-MAX_LYRICS_SYNC_OFFSET_MS, MAX_LYRICS_SYNC_OFFSET_MS),
+    })
+}
+
 fn db_err(err: rusqlite::Error) -> String {
     format!("library database error: {err}")
+}
+
+fn restore_rollback_message(message: String, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => message,
+        Err(err) => format!(
+            "{message}; rollback failed: {err}. The pre-restore safety backup remains available."
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -3408,5 +4130,544 @@ mod tests {
 
         // Drop the old handle so only the migrated database remains in scope.
         drop(library);
+    }
+
+    #[test]
+    fn user_lyrics_crud_offsets_persist_and_cascade_on_track_removal() {
+        let (dir, library, ids) = library_with_test_tracks("user-lyrics", 2);
+        assert_eq!(ids.len(), 2);
+
+        library
+            .save_user_lyrics(
+                ids[0],
+                "[00:01.00]One\n[00:02.00]Two",
+                true,
+                Some("/home/user/lyrics/Song.lrc"),
+            )
+            .unwrap();
+        let saved = library.get_user_lyrics(ids[0]).unwrap().unwrap();
+        assert!(saved.synchronized);
+        assert_eq!(saved.text, "[00:01.00]One\n[00:02.00]Two");
+        assert_eq!(saved.source_file_name.as_deref(), Some("Song.lrc"));
+        assert!(saved.updated_at > 0);
+
+        library.save_lyrics_sync_offset(ids[0], -750).unwrap();
+        assert_eq!(library.get_lyrics_sync_offset(ids[0]).unwrap(), -750);
+
+        let db_path = dir.path().join(DATABASE_FILE_NAME);
+        drop(library);
+        let reopened = Library::open(db_path).unwrap();
+        let persisted = reopened.get_user_lyrics(ids[0]).unwrap().unwrap();
+        assert_eq!(persisted, saved);
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), -750);
+
+        // Replacing imported lyrics keeps one consistent association per track.
+        reopened
+            .save_user_lyrics(ids[0], "Plain user line", false, Some("New.txt"))
+            .unwrap();
+        let replaced = reopened.get_user_lyrics(ids[0]).unwrap().unwrap();
+        assert!(!replaced.synchronized);
+        assert_eq!(replaced.text, "Plain user line");
+        assert_eq!(replaced.source_file_name.as_deref(), Some("New.txt"));
+
+        assert!(reopened.save_user_lyrics(ids[0], "", false, None).is_err());
+        assert!(reopened
+            .save_user_lyrics(ids[0], "\0bad", false, None)
+            .is_err());
+
+        // Offsets clamp to the supported range; zero clears the row.
+        reopened.save_lyrics_sync_offset(ids[0], 9_999_999).unwrap();
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 600_000);
+        reopened
+            .save_lyrics_sync_offset(ids[0], -9_999_999)
+            .unwrap();
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), -600_000);
+        reopened.save_lyrics_sync_offset(ids[0], 0).unwrap();
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 0);
+
+        // A second track keeps independent data.
+        reopened
+            .save_user_lyrics(ids[1], "Other track", false, None)
+            .unwrap();
+        reopened.save_lyrics_sync_offset(ids[1], 120).unwrap();
+
+        // Deleting the first music file cascades its user lyrics and offset.
+        let tracks = reopened.get_tracks().unwrap();
+        let first_path = tracks
+            .iter()
+            .find(|track| track.id == ids[0])
+            .unwrap()
+            .path
+            .clone();
+        fs::remove_file(first_path).unwrap();
+        reopened.scan_with_progress(|_| {}).unwrap();
+        assert!(reopened.get_user_lyrics(ids[0]).unwrap().is_none());
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 0);
+        assert!(reopened.get_user_lyrics(ids[1]).unwrap().is_some());
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[1]).unwrap(), 120);
+
+        reopened.delete_user_lyrics(ids[1]).unwrap();
+        assert!(reopened.get_user_lyrics(ids[1]).unwrap().is_none());
+        reopened.delete_user_lyrics(ids[1]).unwrap();
+    }
+
+    #[test]
+    fn app_settings_validate_persist_and_decode_boolean_false() {
+        let (dir, library, _ids) = library_with_test_tracks("app-settings", 1);
+        let defaults = library.get_app_settings().unwrap();
+        assert!(defaults.lyrics_auto_scroll);
+        assert!(defaults.lyrics_show_source);
+        assert_eq!(defaults.output_device_id, None);
+        assert_eq!(defaults.lyrics_sync_step_ms, 100);
+        assert_eq!(defaults.lyrics_font_size, "normal");
+        assert_eq!(defaults.track_density, "comfortable");
+
+        // Boolean false must read back false for both stored spellings.
+        library
+            .save_app_setting("lyrics_auto_scroll", "false")
+            .unwrap();
+        assert!(!library.get_app_settings().unwrap().lyrics_auto_scroll);
+        library.save_app_setting("lyrics_auto_scroll", "0").unwrap();
+        assert!(!library.get_app_settings().unwrap().lyrics_auto_scroll);
+        library.save_app_setting("lyrics_show_source", "1").unwrap();
+        assert!(library.get_app_settings().unwrap().lyrics_show_source);
+        assert!(library
+            .save_app_setting("lyrics_auto_scroll", "banana")
+            .is_err());
+
+        assert!(library
+            .save_app_setting("lyrics_sync_step_ms", "250")
+            .is_ok());
+        assert!(library
+            .save_app_setting("lyrics_sync_step_ms", "123")
+            .is_err());
+        assert!(library
+            .save_app_setting("lyrics_font_size", "large")
+            .is_ok());
+        assert!(library
+            .save_app_setting("lyrics_font_size", "huge")
+            .is_err());
+        assert!(library.save_app_setting("track_density", "compact").is_ok());
+        assert!(library.save_app_setting("track_density", "tiny").is_err());
+        assert!(library.save_app_setting("unknown_key", "1").is_err());
+        assert!(library
+            .save_app_setting("output_device_id", " alsa:hw:1,0 ")
+            .is_ok());
+
+        {
+            let conn = Connection::open(dir.path().join(DATABASE_FILE_NAME)).unwrap();
+            set_setting(&conn, "lyrics_show_source", "false").unwrap();
+        }
+        assert!(!library.get_app_settings().unwrap().lyrics_show_source);
+
+        let db_path = dir.path().join(DATABASE_FILE_NAME);
+        drop(library);
+        let reopened = Library::open(db_path).unwrap();
+        let saved = reopened.get_app_settings().unwrap();
+        assert!(!saved.lyrics_auto_scroll);
+        assert!(!saved.lyrics_show_source);
+        assert_eq!(saved.lyrics_sync_step_ms, 250);
+        assert_eq!(saved.lyrics_font_size, "large");
+        assert_eq!(saved.track_density, "compact");
+        assert_eq!(saved.output_device_id.as_deref(), Some("alsa:hw:1,0"));
+
+        reopened.save_app_setting("output_device_id", "").unwrap();
+        assert_eq!(reopened.get_app_settings().unwrap().output_device_id, None);
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_without_losing_library_data() {
+        let (dir, library, ids) = library_with_test_tracks("migrate-v4", 1);
+        let playlist = library.create_playlist("Keep Me").unwrap();
+        library.add_track_to_playlist(playlist.id, ids[0]).unwrap();
+        library.save_volume(42).unwrap();
+
+        {
+            let conn = Connection::open(dir.path().join(DATABASE_FILE_NAME)).unwrap();
+            conn.execute_batch(
+                "DROP TABLE user_lyrics;
+                 DROP TABLE lyrics_sync_offsets;
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+
+        let db_path = dir.path().join(DATABASE_FILE_NAME);
+        let migrated = Library::open(db_path).unwrap();
+        {
+            let conn = Connection::open(dir.path().join(DATABASE_FILE_NAME)).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+        }
+        assert_eq!(migrated.get_saved_volume().unwrap(), Some(42));
+        assert_eq!(migrated.get_playlists().unwrap().len(), 1);
+        assert_eq!(
+            migrated.get_playlist_track_ids(playlist.id).unwrap(),
+            vec![ids[0]]
+        );
+        assert!(migrated.get_user_lyrics(ids[0]).unwrap().is_none());
+        assert_eq!(migrated.get_lyrics_sync_offset(ids[0]).unwrap(), 0);
+        migrated
+            .save_user_lyrics(ids[0], "[00:01.00]After migration", true, None)
+            .unwrap();
+        migrated.save_lyrics_sync_offset(ids[0], 250).unwrap();
+        assert_eq!(
+            migrated.get_user_lyrics(ids[0]).unwrap().unwrap().text,
+            "[00:01.00]After migration"
+        );
+        assert_eq!(migrated.get_lyrics_sync_offset(ids[0]).unwrap(), 250);
+    }
+
+    #[test]
+    fn combined_lyrics_source_queries_match_individual_records() {
+        let (_dir, library, ids) = library_with_test_tracks("lyrics-source-data", 2);
+        library
+            .save_user_lyrics(ids[0], "[00:01.00]User line", true, Some("Local.lrc"))
+            .unwrap();
+        library.save_lyrics_sync_offset(ids[0], 120).unwrap();
+
+        let first = library
+            .get_track_lyrics_source_data(ids[0])
+            .unwrap()
+            .expect("track exists");
+        assert_eq!(first.track_id, ids[0]);
+        assert_eq!(first.context.format, "wav");
+        assert!(first.context.file_name.ends_with(".wav"));
+        assert_eq!(first.sync_offset_ms, 120);
+        let user = first.user_lyrics.as_ref().expect("user lyrics");
+        assert!(user.synchronized);
+        assert_eq!(user.text, "[00:01.00]User line");
+        assert_eq!(user.source_file_name.as_deref(), Some("Local.lrc"));
+
+        let second = library
+            .get_track_lyrics_source_data(ids[1])
+            .unwrap()
+            .expect("track exists");
+        assert_eq!(second.track_id, ids[1]);
+        assert!(second.user_lyrics.is_none());
+        assert_eq!(second.sync_offset_ms, 0);
+
+        let all = library.get_all_track_lyrics_source_data().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], first);
+        assert_eq!(all[1], second);
+        assert!(library
+            .get_track_lyrics_source_data(999_999)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn inaccessible_folder_root_is_preserved_and_reported_during_rescan() {
+        let (dir, library, ids) = library_with_test_tracks("preserve-missing-root", 2);
+        let folder_path = PathBuf::from(&library.get_folders().unwrap()[0].path);
+        let moved_path = dir.path().join("disconnected-music");
+        fs::rename(&folder_path, &moved_path).unwrap();
+
+        let report = library.scan_with_progress(|_| {}).unwrap();
+        assert!(report.skipped_count >= 1);
+        assert!(report
+            .skipped_files
+            .iter()
+            .any(|issue| issue.reason.contains("existing entries preserved")));
+        assert_eq!(library.get_tracks().unwrap().len(), 2);
+        assert_eq!(library.get_playlists().unwrap().len(), 0);
+        assert_eq!(library.get_folders().unwrap()[0].track_count, 2);
+        assert!(!library.check_track_available(ids[0]).unwrap());
+    }
+
+    #[test]
+    fn library_file_status_reports_missing_files_without_modifying_records() {
+        let (_dir, library, ids) = library_with_test_tracks("file-status", 2);
+        let tracks = library.get_tracks().unwrap();
+        let status = library.library_file_status().unwrap();
+        assert_eq!(status.total, 2);
+        assert_eq!(status.available, 2);
+        assert_eq!(status.missing, 0);
+        assert!(status.missing_files.is_empty());
+
+        let removed = tracks.iter().find(|track| track.id == ids[0]).unwrap();
+        fs::remove_file(&removed.path).unwrap();
+        let status = library.library_file_status().unwrap();
+        assert_eq!(status.total, 2);
+        assert_eq!(status.available, 1);
+        assert_eq!(status.missing, 1);
+        assert_eq!(status.missing_files, vec![removed.file_name.clone()]);
+        assert_eq!(library.get_tracks().unwrap().len(), 2);
+        assert!(!library.check_track_available(ids[0]).unwrap());
+    }
+
+    #[test]
+    fn backup_and_restore_round_trip_preserves_database_and_artwork() {
+        let (dir, library, ids) = library_with_test_tracks("backup-roundtrip", 2);
+        let playlist = library.create_playlist("Backup Playlist").unwrap();
+        library.add_track_to_playlist(playlist.id, ids[0]).unwrap();
+        library
+            .save_user_lyrics(ids[0], "[00:01.00]Saved lyric", true, Some("Song.lrc"))
+            .unwrap();
+        library.save_lyrics_sync_offset(ids[0], 240).unwrap();
+        library.save_volume(31).unwrap();
+        let saved_queue = QueueState {
+            entries: vec![
+                QueueEntry {
+                    entry_id: "e1".to_string(),
+                    track_id: ids[0],
+                },
+                QueueEntry {
+                    entry_id: "e2".to_string(),
+                    track_id: ids[0],
+                },
+                QueueEntry {
+                    entry_id: "e3".to_string(),
+                    track_id: ids[1],
+                },
+            ],
+            current_entry_id: Some("e2".to_string()),
+            shuffle: true,
+            repeat_mode: "all".to_string(),
+            play_order: vec!["e2".to_string(), "e3".to_string(), "e1".to_string()],
+            revision: 1,
+        };
+        library.save_queue_state(&saved_queue).unwrap();
+        let saved_session = PlaybackSession {
+            track_id: Some(ids[1]),
+            entry_id: Some("e3".to_string()),
+            position_ms: 12345,
+            revision: 1,
+        };
+        library.save_playback_session(&saved_session).unwrap();
+        library
+            .save_app_setting("output_device_id", "alsa:test-device")
+            .unwrap();
+        library.save_app_setting("lyrics_auto_scroll", "0").unwrap();
+        library
+            .save_app_setting("lyrics_sync_step_ms", "250")
+            .unwrap();
+        library
+            .save_app_setting("lyrics_font_size", "large")
+            .unwrap();
+        library
+            .save_app_setting("track_density", "compact")
+            .unwrap();
+        let saved_settings = library.get_app_settings().unwrap();
+
+        let artwork_dir = library.artwork_dir().to_path_buf();
+        let artwork_file = artwork_dir.join("backup-test.png");
+        fs::write(&artwork_file, b"artwork-before-backup").unwrap();
+
+        let backup_path = dir.path().join("roundtrip.mmpbackup");
+        let report = crate::backup::create_backup(&library, &backup_path, "test").unwrap();
+        assert_eq!(report.artwork_count, 1);
+        assert!(backup_path.is_file());
+        let info = crate::backup::inspect_backup(&backup_path).unwrap();
+        assert_eq!(info.artwork_count, 1);
+
+        library.delete_playlist(playlist.id).unwrap();
+        library.delete_user_lyrics(ids[0]).unwrap();
+        library.save_lyrics_sync_offset(ids[0], 0).unwrap();
+        library.save_volume(77).unwrap();
+        library
+            .save_queue_state(&QueueState {
+                revision: 2,
+                ..QueueState::default()
+            })
+            .unwrap();
+        library
+            .save_playback_session(&PlaybackSession {
+                track_id: Some(ids[0]),
+                entry_id: Some("e1".to_string()),
+                position_ms: 999,
+                revision: 2,
+            })
+            .unwrap();
+        library.save_app_setting("output_device_id", "").unwrap();
+        library
+            .save_app_setting("track_density", "comfortable")
+            .unwrap();
+        fs::write(&artwork_file, b"artwork-after-backup").unwrap();
+        fs::write(artwork_dir.join("extra.png"), b"extra").unwrap();
+
+        let restore = crate::backup::restore_backup(&library, &backup_path, "test").unwrap();
+        assert!(Path::new(&restore.safety_backup_path).is_file());
+        assert_eq!(restore.artwork_count, 1);
+        assert_eq!(library.get_saved_volume().unwrap(), Some(31));
+        assert_eq!(library.get_playlists().unwrap().len(), 1);
+        assert_eq!(
+            library.get_playlist_track_ids(playlist.id).unwrap(),
+            vec![ids[0]]
+        );
+        assert_eq!(
+            library.get_user_lyrics(ids[0]).unwrap().unwrap().text,
+            "[00:01.00]Saved lyric"
+        );
+        assert_eq!(library.get_lyrics_sync_offset(ids[0]).unwrap(), 240);
+        assert_eq!(library.get_tracks().unwrap().len(), 2);
+        assert_eq!(fs::read(&artwork_file).unwrap(), b"artwork-before-backup");
+        assert!(!artwork_dir.join("extra.png").exists());
+        assert_eq!(library.get_queue_state().unwrap(), saved_queue);
+        assert_eq!(library.get_playback_session().unwrap(), saved_session);
+        assert_eq!(library.get_app_settings().unwrap(), saved_settings);
+
+        let safety_info =
+            crate::backup::inspect_backup(Path::new(&restore.safety_backup_path)).unwrap();
+        assert_eq!(safety_info.artwork_count, 2);
+    }
+
+    #[test]
+    fn restore_rolls_back_artwork_and_database_on_replacement_failure() {
+        let (dir, library, _ids) = library_with_test_tracks("restore-rollback", 2);
+        library.save_volume(42).unwrap();
+        let artwork_dir = library.artwork_dir().to_path_buf();
+        let old_artwork = artwork_dir.join("old.png");
+        fs::write(&old_artwork, b"old-artwork").unwrap();
+        let live_database = library.database_path().to_path_buf();
+
+        for fail_step in ["before-replace-database", "after-replace-database"] {
+            let staged_database = dir.path().join(format!("staged-{fail_step}.sqlite3"));
+            fs::copy(&live_database, &staged_database).unwrap();
+            let staged_artwork = dir.path().join(format!("staged-artwork-{fail_step}"));
+            fs::create_dir_all(&staged_artwork).unwrap();
+            fs::write(staged_artwork.join("new.png"), b"new-artwork").unwrap();
+
+            let error = library
+                .apply_backup_restore_with_hook(&staged_database, &staged_artwork, |step| {
+                    if step == fail_step {
+                        Err(format!("injected failure at {step}"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+            assert!(
+                error.contains("injected failure"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(library.get_tracks().unwrap().len(), 2);
+            assert_eq!(library.get_saved_volume().unwrap(), Some(42));
+            assert_eq!(fs::read(&old_artwork).unwrap(), b"old-artwork");
+            assert!(!artwork_dir.join("new.png").exists());
+
+            let leftovers: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    name.starts_with("library.sqlite3.restore-")
+                        || name.starts_with("artwork.restore-previous-")
+                })
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "restore rollback left temporary paths: {leftovers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanning_blocks_snapshot_restore_and_backup() {
+        let (dir, library, _ids) = library_with_test_tracks("scanning-backup-guard", 1);
+        library.scanning.store(true, Ordering::Release);
+        let snapshot = dir.path().join("snapshot.sqlite3");
+        assert!(library
+            .create_database_snapshot(&snapshot)
+            .unwrap_err()
+            .contains("scan is in progress"));
+        let archive = dir.path().join("blocked.mmpbackup");
+        assert!(crate::backup::create_backup(&library, &archive, "test")
+            .unwrap_err()
+            .contains("scan is in progress"));
+        assert!(crate::backup::restore_backup(&library, &archive, "test")
+            .unwrap_err()
+            .contains("scan is in progress"));
+        let staged_artwork = dir.path().join("staged-artwork-scan");
+        fs::create_dir_all(&staged_artwork).unwrap();
+        assert!(library
+            .apply_backup_restore(&library.database_path(), &staged_artwork)
+            .unwrap_err()
+            .contains("scan is in progress"));
+        library.scanning.store(false, Ordering::Release);
+        assert_eq!(library.get_tracks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn newer_schema_missing_tables_and_foreign_key_violations_are_rejected() {
+        let dir = TestDir::new("schema-validation");
+        let newer_db = dir.path().join("newer.sqlite3");
+        {
+            let conn = Connection::open(&newer_db).unwrap();
+            conn.execute_batch("CREATE TABLE future (id INTEGER); PRAGMA user_version = 99;")
+                .unwrap();
+        }
+        let error = Library::open(newer_db.clone())
+            .err()
+            .expect("must reject newer schema");
+        assert!(error.contains("newer than this version supports"));
+        {
+            let conn = Connection::open(&newer_db).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 99);
+        }
+
+        let missing_tables = dir.path().join("missing-tables.sqlite3");
+        {
+            let conn = Connection::open(&missing_tables).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE placeholder (id INTEGER); PRAGMA user_version = {SCHEMA_VERSION};"
+            ))
+            .unwrap();
+        }
+        assert!(Library::validate_restorable_database(&missing_tables)
+            .unwrap_err()
+            .contains("missing table"));
+
+        let unsupported_version = dir.path().join("unsupported-version.sqlite3");
+        {
+            let conn = Connection::open(&unsupported_version).unwrap();
+            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        }
+        assert!(Library::validate_restorable_database(&unsupported_version)
+            .unwrap_err()
+            .contains("not supported"));
+
+        let (_library_dir, library, ids) = library_with_test_tracks("fk-validation", 1);
+        let playlist = library.create_playlist("FK Playlist").unwrap();
+        let _ = ids;
+        let db_path = library.database_path().to_path_buf();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            conn.execute(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position)
+                 VALUES (99999, 99999, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        assert!(Library::validate_restorable_database(&db_path)
+            .unwrap_err()
+            .contains("foreign key check"));
+        let _ = playlist;
+    }
+
+    #[test]
+    fn restore_rejects_invalid_database_before_touching_current_data() {
+        let (dir, library, _ids) = library_with_test_tracks("reject-bad-restore", 2);
+        let bad_database = dir.path().join("bad.sqlite3");
+        fs::write(&bad_database, b"this is not a sqlite database").unwrap();
+        let staged_artwork = dir.path().join("staged-artwork");
+        fs::create_dir_all(&staged_artwork).unwrap();
+
+        assert!(Library::validate_restorable_database(&bad_database).is_err());
+        assert!(library
+            .apply_backup_restore(&bad_database, &staged_artwork)
+            .is_err());
+        assert_eq!(library.get_tracks().unwrap().len(), 2);
+        assert_eq!(library.get_folders().unwrap()[0].track_count, 2);
     }
 }

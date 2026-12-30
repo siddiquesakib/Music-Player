@@ -5,14 +5,22 @@
 //! worker threads or the UI thread. `player_get_state`/diagnostics/health only
 //! clone cheap cached snapshots and stay synchronous.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::audio::{AudioEngine, AudioError, EngineHealth, PlaybackDiagnostics, PlaybackState};
-use crate::library::{
-    Library, LibraryTrack, MusicFolder, PlaybackSession, Playlist, QueueState, ScanReport,
+use crate::audio::{
+    AudioEngine, AudioError, EngineHealth, OutputDevicesSnapshot, PlaybackDiagnostics,
+    PlaybackState,
 };
-use crate::lyrics::{self, LyricsDiagnostics, LyricsDocument, TrackContext};
+use crate::backup::{self, BackupInfo, BackupReport, RestoreReport};
+use crate::library::{
+    AppSettings, Library, LibraryFileStatus, LibraryTrack, MusicFolder, PlaybackSession, Playlist,
+    QueueState, ScanReport, UserLyricsRecord,
+};
+use crate::lyrics::{self, LyricsDiagnostics, LyricsDocument, PickedLyricsFile};
+use crate::lyrics_cache::{LyricsCache, LyricsCoverageReport};
 
 // Commands are registered by their function name, so their parameter names map
 // to camelCase keys in JavaScript (`positionMs`, `volume`, `path`). Player
@@ -130,6 +138,35 @@ pub fn player_get_engine_health(engine: State<'_, AudioEngine>) -> EngineHealth 
     engine.health()
 }
 
+#[tauri::command]
+pub fn player_list_output_devices(engine: State<'_, AudioEngine>) -> OutputDevicesSnapshot {
+    engine.list_output_devices()
+}
+
+#[tauri::command]
+pub async fn player_set_output_device(
+    engine: State<'_, AudioEngine>,
+    library: State<'_, Library>,
+    device_id: Option<String>,
+) -> Result<PlaybackState, AudioError> {
+    let engine = engine.inner().clone();
+    let library = library.inner().clone();
+    let selected = device_id.clone();
+    let state =
+        run_player_command(engine, move |engine| engine.set_output_device(selected)).await?;
+    if let Err(err) = run_library_command(library, move |library| {
+        library.save_app_setting("output_device_id", device_id.as_deref().unwrap_or(""))
+    })
+    .await
+    {
+        return Err(AudioError::engine_error(
+            "The output device changed, but the preference could not be saved.",
+            Some(err),
+        ));
+    }
+    Ok(state)
+}
+
 // ---------------------------------------------------------------------------
 // Music library commands
 // ---------------------------------------------------------------------------
@@ -189,9 +226,22 @@ pub async fn get_music_folders(library: State<'_, Library>) -> Result<Vec<MusicF
 #[tauri::command]
 pub async fn scan_music_library(app: AppHandle) -> Result<ScanReport, String> {
     let library = app.state::<Library>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || library.scan(&app))
-        .await
-        .map_err(|err| format!("library scan task failed: {err}"))?
+    let cache = app.state::<LyricsCache>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = library.scan(&app);
+        cache.clear();
+        result
+    })
+    .await
+    .map_err(|err| format!("library scan task failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn get_library_file_status(
+    library: State<'_, Library>,
+) -> Result<LibraryFileStatus, String> {
+    let library = library.inner().clone();
+    run_library_command(library, |library| library.library_file_status()).await
 }
 
 #[tauri::command]
@@ -203,10 +253,17 @@ pub async fn get_library_tracks(library: State<'_, Library>) -> Result<Vec<Libra
 #[tauri::command]
 pub async fn remove_music_folder(
     library: State<'_, Library>,
+    cache: State<'_, LyricsCache>,
     folder_id: i64,
 ) -> Result<(), String> {
     let library = library.inner().clone();
-    run_library_command(library, move |library| library.remove_folder(folder_id)).await
+    let cache = cache.inner().clone();
+    run_library_command(library, move |library| {
+        let result = library.remove_folder(folder_id);
+        cache.clear();
+        result
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -350,33 +407,16 @@ pub async fn check_track_available(
     .await
 }
 
-fn lyrics_context_for_track(
-    library: &Library,
-    track_id: i64,
-) -> Result<Option<(String, String, TrackContext)>, String> {
-    let Some(context) = library.get_track_lyrics_context(track_id)? else {
-        return Ok(None);
-    };
-    let track_context = TrackContext {
-        title: context.title,
-        artist: context.artist,
-        album: context.album,
-        file_name: Some(context.file_name),
-    };
-    Ok(Some((context.path, context.format, track_context)))
-}
-
 #[tauri::command]
 pub async fn get_track_lyrics(
     library: State<'_, Library>,
+    cache: State<'_, LyricsCache>,
     track_id: i64,
 ) -> Result<LyricsDocument, String> {
     let library = library.inner().clone();
+    let cache = cache.inner().clone();
     run_library_command(library, move |library| {
-        let Some((path, format, context)) = lyrics_context_for_track(&library, track_id)? else {
-            return Ok(LyricsDocument::not_found(None));
-        };
-        Ok(lyrics::load_lyrics_for_track(std::path::Path::new(&path), &format, &context).document)
+        Ok(cache.resolve_track(&library, track_id)?.document)
     })
     .await
 }
@@ -386,17 +426,259 @@ pub async fn get_track_lyrics(
 #[tauri::command]
 pub async fn get_track_lyrics_diagnostics(
     library: State<'_, Library>,
+    cache: State<'_, LyricsCache>,
     track_id: i64,
 ) -> Result<LyricsDiagnostics, String> {
     let library = library.inner().clone();
+    let cache = cache.inner().clone();
     run_library_command(library, move |library| {
-        let Some((path, format, context)) = lyrics_context_for_track(&library, track_id)? else {
-            return Ok(LyricsDiagnostics::default());
-        };
-        Ok(
-            lyrics::load_lyrics_for_track(std::path::Path::new(&path), &format, &context)
-                .diagnostics,
-        )
+        Ok(cache.resolve_track(&library, track_id)?.diagnostics)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn get_library_lyrics_coverage(
+    library: State<'_, Library>,
+    cache: State<'_, LyricsCache>,
+) -> Result<LyricsCoverageReport, String> {
+    let library = library.inner().clone();
+    let cache = cache.inner().clone();
+    run_library_command(library, move |library| cache.coverage_report(&library)).await
+}
+
+#[tauri::command]
+pub async fn get_user_lyrics(
+    library: State<'_, Library>,
+    track_id: i64,
+) -> Result<Option<UserLyricsRecord>, String> {
+    let library = library.inner().clone();
+    run_library_command(library, move |library| library.get_user_lyrics(track_id)).await
+}
+
+#[tauri::command]
+pub async fn save_user_lyrics(
+    library: State<'_, Library>,
+    cache: State<'_, LyricsCache>,
+    track_id: i64,
+    text: String,
+    synchronized: bool,
+    source_file_name: Option<String>,
+) -> Result<(), String> {
+    let library = library.inner().clone();
+    let cache = cache.inner().clone();
+    run_library_command(library, move |library| {
+        if text.trim().is_empty() {
+            return Err("lyrics text must not be empty".to_string());
+        }
+        let parsed = lyrics::parse_lrc(&text);
+        if synchronized {
+            if parsed.lines.is_empty() {
+                return Err(
+                    "Synchronized lyrics must contain at least one valid timestamped line."
+                        .to_string(),
+                );
+            }
+            if let Some(error) = parsed.parse_errors.first() {
+                return Err(format!("Lyrics contain malformed LRC: {error}"));
+            }
+        }
+        library.save_user_lyrics(
+            track_id,
+            &text,
+            synchronized && !parsed.lines.is_empty(),
+            source_file_name.as_deref(),
+        )?;
+        cache.invalidate_track(track_id);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_user_lyrics(
+    library: State<'_, Library>,
+    cache: State<'_, LyricsCache>,
+    track_id: i64,
+) -> Result<(), String> {
+    let library = library.inner().clone();
+    let cache = cache.inner().clone();
+    run_library_command(library, move |library| {
+        library.delete_user_lyrics(track_id)?;
+        cache.invalidate_track(track_id);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_lyrics_sync_offset(
+    library: State<'_, Library>,
+    cache: State<'_, LyricsCache>,
+    track_id: i64,
+    offset_ms: i64,
+) -> Result<(), String> {
+    let library = library.inner().clone();
+    let cache = cache.inner().clone();
+    run_library_command(library, move |library| {
+        library.save_lyrics_sync_offset(track_id, offset_ms)?;
+        cache.invalidate_track(track_id);
+        Ok(())
+    })
+    .await
+}
+
+/// Read a user-selected local `.lrc`/`.txt` file (max 2 MiB). Only the text is
+/// returned; the original file is never modified or copied into the audio folder.
+#[tauri::command]
+pub async fn pick_lyrics_file(app: AppHandle) -> Result<Option<PickedLyricsFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = app
+            .dialog()
+            .file()
+            .set_title("Choose local lyrics file (.lrc or .txt)")
+            .add_filter("Lyrics", &["lrc", "txt"])
+            .blocking_pick_file()
+            .and_then(|file| file.into_path().ok());
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .unwrap_or_default();
+        if extension != "lrc" && extension != "txt" {
+            return Err("select a .lrc or .txt lyrics file".to_string());
+        }
+        let meta = std::fs::metadata(&path).map_err(|err| format!("cannot read file: {err}"))?;
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            return Err("select a regular .lrc or .txt file under 2 MiB".to_string());
+        }
+        let bytes = std::fs::read(&path).map_err(|err| format!("cannot read file: {err}"))?;
+        let text = String::from_utf8_lossy(&bytes)
+            .trim_start_matches('\u{feff}')
+            .to_string();
+        let parsed = lyrics::parse_lrc(&text);
+        if extension == "lrc" && parsed.lines.is_empty() && !parsed.parse_errors.is_empty() {
+            return Err(format!(
+                "LRC file contains malformed timestamp lines: {}",
+                parsed.parse_errors[0]
+            ));
+        }
+        let synchronized = !parsed.lines.is_empty();
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("lyrics.txt")
+            .to_string();
+        Ok(Some(PickedLyricsFile {
+            file_name,
+            text,
+            synchronized,
+        }))
+    })
+    .await
+    .map_err(|err| format!("lyrics file picker task failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn get_app_settings(library: State<'_, Library>) -> Result<AppSettings, String> {
+    let library = library.inner().clone();
+    run_library_command(library, |library| library.get_app_settings()).await
+}
+
+#[tauri::command]
+pub async fn save_app_setting(
+    library: State<'_, Library>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    let library = library.inner().clone();
+    run_library_command(library, move |library| {
+        library.save_app_setting(&key, &value)
+    })
+    .await
+}
+
+fn default_backup_file_name() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    format!("my-music-player-backup-{seconds}.mmpbackup")
+}
+
+#[tauri::command]
+pub async fn create_app_backup(app: AppHandle) -> Result<Option<BackupReport>, String> {
+    let library = app.state::<Library>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(mut path) = app
+            .dialog()
+            .file()
+            .set_title("Save application backup")
+            .add_filter("My Music Player backup", &["mmpbackup"])
+            .set_file_name(&default_backup_file_name())
+            .blocking_save_file()
+            .and_then(|file| file.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        if path.extension().is_none() {
+            path.set_extension("mmpbackup");
+        }
+        let report = backup::create_backup(&library, &path, env!("CARGO_PKG_VERSION"))?;
+        Ok(Some(report))
+    })
+    .await
+    .map_err(|err| format!("backup task failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn pick_app_backup(app: AppHandle) -> Result<Option<BackupInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = app
+            .dialog()
+            .file()
+            .set_title("Choose application backup to restore")
+            .add_filter("My Music Player backup", &["mmpbackup"])
+            .blocking_pick_file()
+            .and_then(|file| file.into_path().ok())
+        else {
+            return Ok(None);
+        };
+        let info = backup::inspect_backup(&path)?;
+        Ok(Some(info))
+    })
+    .await
+    .map_err(|err| format!("backup inspection task failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn restore_app_backup(
+    library: State<'_, Library>,
+    cache: State<'_, LyricsCache>,
+    backup_path: String,
+) -> Result<RestoreReport, String> {
+    if backup_path.trim().is_empty() {
+        return Err("no backup file was selected".to_string());
+    }
+    let library = library.inner().clone();
+    let cache = cache.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = backup::restore_backup(
+            &library,
+            std::path::Path::new(&backup_path),
+            env!("CARGO_PKG_VERSION"),
+        )?;
+        cache.clear();
+        Ok(report)
+    })
+    .await
+    .map_err(|err| format!("restore task failed: {err}"))?
+}
+
+#[tauri::command]
+pub async fn quit_application(app: AppHandle) {
+    app.exit(0);
 }

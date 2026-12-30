@@ -1,14 +1,17 @@
 mod artwork;
 mod audio;
+mod backup;
 mod commands;
 mod library;
 mod lyrics;
+mod lyrics_cache;
 mod metadata;
 
 use tauri::Manager;
 
 use audio::AudioEngine;
 use library::Library;
+use lyrics_cache::LyricsCache;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -22,13 +25,33 @@ pub fn run() {
             // Start the dedicated audio engine thread and manage its handle so
             // the `player_*` commands can reach it through `State`. Spawn
             // failures propagate instead of leaving a silent zombie engine.
-            let engine = AudioEngine::new(app.handle().clone())
-                .map_err(|err| std::io::Error::other(err.message))?;
+            let engine = AudioEngine::new(app.handle().clone()).map_err(|err| {
+                std::io::Error::other(format!(
+                    "My Music Player could not start the audio engine: {}",
+                    err.message
+                ))
+            })?;
             app.manage(engine);
 
             // Open the persistent SQLite music library in the app data dir.
-            let library = Library::new(app.handle()).map_err(std::io::Error::other)?;
+            let library = Library::new(app.handle()).map_err(|err| {
+                std::io::Error::other(format!(
+                    "My Music Player could not open the music library: {err}"
+                ))
+            })?;
             app.manage(library);
+            app.manage(LyricsCache::new());
+
+            // Apply the persisted output device preference before playback starts.
+            if let (Some(engine), Some(library)) =
+                (app.try_state::<AudioEngine>(), app.try_state::<Library>())
+            {
+                if let Ok(settings) = library.get_app_settings() {
+                    if let Some(device_id) = settings.output_device_id {
+                        engine.restore_output_device_preference(Some(device_id));
+                    }
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -44,10 +67,13 @@ pub fn run() {
             commands::player_get_state,
             commands::player_get_diagnostics,
             commands::player_get_engine_health,
+            commands::player_list_output_devices,
+            commands::player_set_output_device,
             commands::pick_music_folder,
             commands::add_music_folder,
             commands::get_music_folders,
             commands::scan_music_library,
+            commands::get_library_file_status,
             commands::get_library_tracks,
             commands::remove_music_folder,
             commands::get_playlists,
@@ -66,6 +92,18 @@ pub fn run() {
             commands::check_track_available,
             commands::get_track_lyrics,
             commands::get_track_lyrics_diagnostics,
+            commands::get_library_lyrics_coverage,
+            commands::get_user_lyrics,
+            commands::save_user_lyrics,
+            commands::delete_user_lyrics,
+            commands::save_lyrics_sync_offset,
+            commands::pick_lyrics_file,
+            commands::get_app_settings,
+            commands::save_app_setting,
+            commands::create_app_backup,
+            commands::pick_app_backup,
+            commands::restore_app_backup,
+            commands::quit_application,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
