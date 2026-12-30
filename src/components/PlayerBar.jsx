@@ -35,6 +35,8 @@ export default function PlayerBar({
   onToggleQueue,
   onOpenNowPlaying = null,
   onOpenLyrics = null,
+  muted = false,
+  onToggleMute = null,
 }) {
   const [seekDraftMs, setSeekDraftMs] = useState(null);
   const seekDraftRef = useRef(null);
@@ -176,6 +178,7 @@ export default function PlayerBar({
           </IconButton>
           <IconButton
             label="Previous"
+            shortcut="Ctrl+←"
             onClick={onPrevious}
             disabled={!canPrevious}
           >
@@ -185,6 +188,7 @@ export default function PlayerBar({
           </IconButton>
           <IconButton
             label={isLoading ? "Loading…" : isPlaying ? "Pause" : "Play"}
+            shortcut="Space"
             onClick={onTogglePlay}
             disabled={!canTogglePlay}
             className="play-pause-button"
@@ -199,7 +203,12 @@ export default function PlayerBar({
               </svg>
             )}
           </IconButton>
-          <IconButton label="Next" onClick={onNext} disabled={!canNext}>
+          <IconButton
+            label="Next"
+            shortcut="Ctrl+→"
+            onClick={onNext}
+            disabled={!canNext}
+          >
             <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
               <path d="M16 6h2v12h-2zM4 6l10 6-10 6z" />
             </svg>
@@ -297,10 +306,33 @@ export default function PlayerBar({
       </div>
 
       <div className="player-volume">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
-          <path d="M3 9v6h4l5 4V5L7 9H3z" />
-          <path d="M16 8a5 5 0 0 1 0 8M18.5 5.5a9 9 0 0 1 0 13" />
-        </svg>
+        {onToggleMute ? (
+          <button
+            type="button"
+            className={`volume-mute-button${muted ? " muted" : ""}`}
+            aria-label={muted ? "Unmute" : "Mute"}
+            aria-pressed={muted}
+            title={muted ? "Unmute (Ctrl+M)" : "Mute (Ctrl+M)"}
+            onClick={onToggleMute}
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M3 9v6h4l5 4V5L7 9H3z" fill="currentColor" stroke="none" />
+              {muted ? (
+                <path d="M16 9l5 6M21 9l-5 6" />
+              ) : (
+                <>
+                  <path d="M16 8a5 5 0 0 1 0 8" />
+                  <path d="M18.5 5.5a9 9 0 0 1 0 13" />
+                </>
+              )}
+            </svg>
+          </button>
+        ) : (
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+            <path d="M3 9v6h4l5 4V5L7 9H3z" />
+            <path d="M16 8a5 5 0 0 1 0 8M18.5 5.5a9 9 0 0 1 0 13" />
+          </svg>
+        )}
         <input
           type="range"
           className="volume-bar"
@@ -311,6 +343,7 @@ export default function PlayerBar({
           onChange={(e) => onSetVolume(Number(e.target.value))}
           aria-label="Volume"
           aria-valuetext={`${playerState.volume}%`}
+          title="Volume (Ctrl+↑ / Ctrl+↓, Ctrl+M to mute)"
           style={{ "--range-progress": `${playerState.volume}%` }}
         />
       </div>

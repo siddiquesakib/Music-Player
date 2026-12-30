@@ -55,6 +55,18 @@ export default function NowPlayingView({
   lyricsDocument = null,
   lyricsLoading = false,
   lyricsError = null,
+  lyricsAutoScroll = true,
+  lyricsShowSource = true,
+  lyricsFontSize = "normal",
+  lyricsSyncStepMs = 100,
+  lyricsSyncBusy = false,
+  muted = false,
+  onToggleMute = null,
+  onImportLyrics = null,
+  onEditLyrics = null,
+  onRemoveLyrics = null,
+  onAdjustLyricsSync = null,
+  onResetLyricsSync = null,
   queuePanel = null,
 }) {
   const [seekDraftMs, setSeekDraftMs] = useState(null);
@@ -282,6 +294,16 @@ export default function NowPlayingView({
                   error={lyricsError}
                   positionMs={clampedPositionMs}
                   onSeek={onSeek}
+                  onImport={onImportLyrics}
+                  onEdit={onEditLyrics}
+                  onRemove={onRemoveLyrics}
+                  syncStepMs={lyricsSyncStepMs}
+                  onAdjustSync={onAdjustLyricsSync}
+                  onResetSync={onResetLyricsSync}
+                  syncBusy={lyricsSyncBusy}
+                  autoScroll={lyricsAutoScroll}
+                  showSource={lyricsShowSource}
+                  fontSize={lyricsFontSize}
                 />
               ) : (
                 <div className="lyrics-empty" role="status">
@@ -435,6 +457,7 @@ export default function NowPlayingView({
               </IconButton>
               <IconButton
                 label="Previous"
+                shortcut="Ctrl+←"
                 onClick={onPrevious}
                 disabled={!canPrevious}
                 className="now-playing-skip"
@@ -445,6 +468,7 @@ export default function NowPlayingView({
               </IconButton>
               <IconButton
                 label={isLoading ? "Loading…" : isPlaying ? "Pause" : "Play"}
+                shortcut="Space"
                 onClick={onTogglePlay}
                 disabled={!canTogglePlay}
                 className="play-pause-button now-playing-play"
@@ -461,6 +485,7 @@ export default function NowPlayingView({
               </IconButton>
               <IconButton
                 label="Next"
+                shortcut="Ctrl+→"
                 onClick={onNext}
                 disabled={!canNext}
                 className="now-playing-skip"
@@ -490,10 +515,33 @@ export default function NowPlayingView({
             </div>
 
             <div className="now-playing-volume">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
-                <path d="M3 9v6h4l5 4V5L7 9H3z" />
-                <path d="M16 8a5 5 0 0 1 0 8M18.5 5.5a9 9 0 0 1 0 13" />
-              </svg>
+              {onToggleMute ? (
+                <button
+                  type="button"
+                  className={`volume-mute-button${muted ? " muted" : ""}`}
+                  aria-label={muted ? "Unmute" : "Mute"}
+                  aria-pressed={muted}
+                  title={muted ? "Unmute (Ctrl+M)" : "Mute (Ctrl+M)"}
+                  onClick={onToggleMute}
+                >
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M3 9v6h4l5 4V5L7 9H3z" fill="currentColor" stroke="none" />
+                    {muted ? (
+                      <path d="M16 9l5 6M21 9l-5 6" />
+                    ) : (
+                      <>
+                        <path d="M16 8a5 5 0 0 1 0 8" />
+                        <path d="M18.5 5.5a9 9 0 0 1 0 13" />
+                      </>
+                    )}
+                  </svg>
+                </button>
+              ) : (
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                  <path d="M3 9v6h4l5 4V5L7 9H3z" />
+                  <path d="M16 8a5 5 0 0 1 0 8M18.5 5.5a9 9 0 0 1 0 13" />
+                </svg>
+              )}
               <input
                 type="range"
                 className="volume-bar"
@@ -504,6 +552,7 @@ export default function NowPlayingView({
                 onChange={(event) => onSetVolume?.(Number(event.target.value))}
                 aria-label="Volume"
                 aria-valuetext={`${volume}%`}
+                title="Volume (Ctrl+↑ / Ctrl+↓, Ctrl+M to mute)"
                 style={{ "--range-progress": `${volume}%` }}
               />
             </div>

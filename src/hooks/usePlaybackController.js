@@ -171,6 +171,7 @@ export function usePlaybackController({
   const volumeUserChangeRef = useRef(false);
   const volumeSaveTimerRef = useRef(null);
   const volumeSaveSeqRef = useRef(0);
+  const volumeSaveFailureNotifiedRef = useRef(false);
   if (persistenceRef.current == null) {
     persistenceRef.current = createQueuePersistence({
       save: (state) => invoke("save_queue_state", { state }),
@@ -382,7 +383,16 @@ export function usePlaybackController({
       clearTimeout(volumeSaveTimerRef.current);
       volumeSaveTimerRef.current = null;
     }
-    void invoke("save_volume", { volume: current }).catch(() => {});
+    void invoke("save_volume", { volume: current })
+      .then(() => {
+        volumeSaveFailureNotifiedRef.current = false;
+      })
+      .catch(() => {
+        if (!volumeSaveFailureNotifiedRef.current && mountedRef.current) {
+          volumeSaveFailureNotifiedRef.current = true;
+          notifyRef.current?.("Could not save the volume setting.", "error");
+        }
+      });
   }, []);
 
   const flushPlaybackSessionOnExit = useCallback(() => {
@@ -730,11 +740,17 @@ export function usePlaybackController({
       volumeSaveSeqRef.current = seq;
       try {
         await invoke("save_volume", { volume: latest });
+        volumeSaveFailureNotifiedRef.current = false;
         if (mountedRef.current && seq === volumeSaveSeqRef.current) {
           lastSavedVolumeRef.current = latest;
         }
       } catch {
-        // Keep the previous baseline; a later change can try again.
+        // Keep the previous baseline; a later change can try again. Notify
+        // once until a save succeeds so repeated failures do not spam toasts.
+        if (!volumeSaveFailureNotifiedRef.current && mountedRef.current) {
+          volumeSaveFailureNotifiedRef.current = true;
+          notifyRef.current?.("Could not save the volume setting.", "error");
+        }
       }
     }, VOLUME_SAVE_DEBOUNCE_MS);
     return () => {

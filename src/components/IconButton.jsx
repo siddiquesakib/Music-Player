@@ -2,6 +2,7 @@ import { memo } from "react";
 
 function IconButton({
   label,
+  shortcut = null,
   onClick,
   disabled = false,
   children,
@@ -17,7 +18,7 @@ function IconButton({
       className={classes}
       type="button"
       aria-label={label}
-      title={label}
+      title={shortcut ? `${label} (${shortcut})` : label}
       aria-pressed={pressed}
       onClick={onClick}
       disabled={disabled}
