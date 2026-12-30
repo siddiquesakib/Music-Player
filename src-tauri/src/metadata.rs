@@ -120,6 +120,28 @@ fn raw_value_lyrics_text(value: &RawValue) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LyricTagKind {
+    Unsynced,
+    Synced,
+}
+
+fn lyric_tag_kind(key: &str) -> Option<LyricTagKind> {
+    match key {
+        "lyrics" | "unsyncedlyrics" | "unsynced_lyrics" | "unsynced lyrics" | "lyrics_unsynced" => {
+            Some(LyricTagKind::Unsynced)
+        }
+        "syncedlyrics"
+        | "synced_lyrics"
+        | "synced lyrics"
+        | "lyrics_synced"
+        | "synchronizedlyrics"
+        | "synchronized_lyrics"
+        | "synchronized lyrics" => Some(LyricTagKind::Synced),
+        _ => None,
+    }
+}
+
 /// Extract embedded lyrics from FLAC Vorbis comments or WAV ID3v2 chunks.
 /// FLAC files are parsed with a targeted metadata-block reader so large
 /// artwork blocks are skipped rather than decoded for a lyrics request.
@@ -132,9 +154,11 @@ pub fn extract_embedded_lyrics(path: &Path, format: &str) -> Result<EmbeddedLyri
     if format == "wav" {
         let (_info_chunk, id3_chunk) = read_wav_metadata_chunks(path);
         if let Some(chunk) = id3_chunk {
+            let mut lyrics = parse_id3_lyrics_chunk(&chunk);
             if let Some(tags) = parse_id3_tags(&chunk) {
-                return Ok(embedded_lyrics_from_tags(&tags));
+                merge_embedded_lyrics(&mut lyrics, embedded_lyrics_from_tags(&tags));
             }
+            return Ok(lyrics);
         }
         return Ok(EmbeddedLyrics::default());
     }
@@ -217,21 +241,23 @@ fn embedded_lyrics_from_tags(tags: &[Tag]) -> EmbeddedLyrics {
                     lyrics.push_error("ID3 SYLT frame is not binary data".to_string());
                 }
             }
-            "lyrics" | "unsyncedlyrics" | "unsynced_lyrics" | "unsynced lyrics" => {
-                lyrics.note_tag(raw_tag_name);
-                match raw_value_lyrics_text(&tag.raw.value) {
-                    Some(text) => lyrics.push_unsynced(raw_tag_name, &text),
-                    None => lyrics.push_error(format!("Lyrics tag {raw_tag_name} is empty")),
+            _ => match lyric_tag_kind(&key) {
+                Some(LyricTagKind::Unsynced) => {
+                    lyrics.note_tag(raw_tag_name);
+                    match raw_value_lyrics_text(&tag.raw.value) {
+                        Some(text) => lyrics.push_unsynced(raw_tag_name, &text),
+                        None => lyrics.push_error(format!("Lyrics tag {raw_tag_name} is empty")),
+                    }
                 }
-            }
-            "syncedlyrics" | "synced_lyrics" | "synced lyrics" => {
-                lyrics.note_tag(raw_tag_name);
-                match raw_value_lyrics_text(&tag.raw.value) {
-                    Some(text) => lyrics.push_synced(raw_tag_name, &text),
-                    None => lyrics.push_error(format!("Lyrics tag {raw_tag_name} is empty")),
+                Some(LyricTagKind::Synced) => {
+                    lyrics.note_tag(raw_tag_name);
+                    match raw_value_lyrics_text(&tag.raw.value) {
+                        Some(text) => lyrics.push_synced(raw_tag_name, &text),
+                        None => lyrics.push_error(format!("Lyrics tag {raw_tag_name} is empty")),
+                    }
                 }
-            }
-            _ => {}
+                None => {}
+            },
         }
     }
     lyrics
@@ -244,6 +270,28 @@ fn parse_id3_tags(chunk: &[u8]) -> Option<Vec<Tag>> {
     Some(buffer.revision.media.tags.clone())
 }
 
+fn merge_embedded_lyrics(target: &mut EmbeddedLyrics, source: EmbeddedLyrics) {
+    for candidate in source.synced {
+        target.push_synced(&candidate.tag, &candidate.text);
+    }
+    for candidate in source.unsynced {
+        target.push_unsynced(&candidate.tag, &candidate.text);
+    }
+    if target.timed_lines.is_empty() {
+        target.timed_lines = source.timed_lines;
+        target.timed_lines_tag = source.timed_lines_tag;
+    }
+    if target.language.is_none() {
+        target.language = source.language;
+    }
+    for error in source.tag_errors {
+        target.push_error(error);
+    }
+    for tag in source.tags_seen {
+        target.note_tag(&tag);
+    }
+}
+
 fn read_flac_vorbis_lyrics(path: &Path) -> Option<EmbeddedLyrics> {
     let mut file = File::open(path).ok()?;
     let mut marker = [0u8; 4];
@@ -252,6 +300,8 @@ fn read_flac_vorbis_lyrics(path: &Path) -> Option<EmbeddedLyrics> {
         return None;
     }
     let mut offset = 4u64;
+    let mut lyrics = EmbeddedLyrics::default();
+    let mut saw_comment_block = false;
     loop {
         file.seek(SeekFrom::Start(offset)).ok()?;
         let mut header = [0u8; 4];
@@ -265,14 +315,15 @@ fn read_flac_vorbis_lyrics(path: &Path) -> Option<EmbeddedLyrics> {
             let mut data = vec![0u8; block_len as usize];
             file.seek(SeekFrom::Start(data_pos)).ok()?;
             file.read_exact(&mut data).ok()?;
-            return Some(parse_vorbis_comment_lyrics(&data));
+            saw_comment_block = true;
+            merge_embedded_lyrics(&mut lyrics, parse_vorbis_comment_lyrics(&data));
         }
         if is_last {
             break;
         }
         offset = data_end;
     }
-    None
+    saw_comment_block.then_some(lyrics)
 }
 
 fn parse_vorbis_comment_lyrics(data: &[u8]) -> EmbeddedLyrics {
@@ -319,22 +370,13 @@ fn parse_vorbis_comment_lyrics(data: &[u8]) -> EmbeddedLyrics {
             continue;
         };
         let tag_name = key.trim();
-        let key = tag_name.to_ascii_lowercase();
-        let lyric_key = matches!(
-            key.as_str(),
-            "lyrics"
-                | "unsyncedlyrics"
-                | "unsynced_lyrics"
-                | "unsynced lyrics"
-                | "syncedlyrics"
-                | "synced_lyrics"
-                | "synced lyrics"
-        );
-        if lyric_key {
+        let key = key.to_ascii_lowercase();
+        let lyric_kind = lyric_tag_kind(&key);
+        if lyric_kind.is_some() {
             lyrics.note_tag(tag_name);
         }
         let cleaned = clean_lyrics_text(value);
-        if lyric_key && cleaned.is_none() {
+        if lyric_kind.is_some() && cleaned.is_none() {
             lyrics.push_error(format!("Vorbis tag {tag_name} is empty"));
             continue;
         }
@@ -347,19 +389,15 @@ fn parse_vorbis_comment_lyrics(data: &[u8]) -> EmbeddedLyrics {
             }
             continue;
         };
-        match key.as_str() {
-            "lyrics" | "unsyncedlyrics" | "unsynced_lyrics" | "unsynced lyrics" => {
-                lyrics.push_unsynced(tag_name, &cleaned);
-            }
-            "syncedlyrics" | "synced_lyrics" | "synced lyrics" => {
-                lyrics.push_synced(tag_name, &cleaned);
-            }
-            "language" => {
+        match lyric_kind {
+            Some(LyricTagKind::Unsynced) => lyrics.push_unsynced(tag_name, &cleaned),
+            Some(LyricTagKind::Synced) => lyrics.push_synced(tag_name, &cleaned),
+            None if key == "language" => {
                 if lyrics.language.is_none() && cleaned.len() <= 16 {
                     lyrics.language = Some(cleaned);
                 }
             }
-            _ => {}
+            None => {}
         }
     }
     lyrics
@@ -468,30 +506,324 @@ fn read_id3_encoded_string(
 }
 
 fn decode_utf16(bytes: &[u8], with_bom: bool) -> String {
-    let mut chunks = bytes.chunks_exact(2);
+    let chunks: Vec<&[u8]> = bytes.chunks_exact(2).collect();
     let mut units: Vec<u16> = chunks
-        .by_ref()
+        .iter()
         .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
         .collect();
-    if with_bom && !units.is_empty() {
+    if units.is_empty() {
+        return String::new();
+    }
+    if with_bom {
         if units[0] == 0xFEFF {
             units.remove(0);
         } else if units[0] == 0xFFFE {
             units.remove(0);
-            units = units.into_iter().map(|unit| unit.swap_bytes()).collect();
-        }
-    } else if !with_bom {
-        // ID3 UTF-16BE.
-    } else {
-        // Without an explicit BOM, ID3 UTF-16 defaults to little-endian on
-        // several writers; detect from zero bytes in the first unit.
-        if let Some(first) = units.first().copied() {
-            if first & 0xFF00 == 0 && first & 0x00FF != 0 {
-                units = units.into_iter().map(|unit| unit.swap_bytes()).collect();
+            for unit in &mut units {
+                *unit = unit.swap_bytes();
+            }
+        } else {
+            // Some writers omit the BOM for encoding 1. Infer little-endian
+            // from the dominant zero-high-byte pattern when it is unambiguous.
+            let le_hint = chunks
+                .iter()
+                .filter(|chunk| chunk[0] != 0 && chunk[1] == 0)
+                .count();
+            let be_hint = chunks
+                .iter()
+                .filter(|chunk| chunk[0] == 0 && chunk[1] != 0)
+                .count();
+            if le_hint > be_hint {
+                for unit in &mut units {
+                    *unit = unit.swap_bytes();
+                }
             }
         }
     }
     String::from_utf16_lossy(&units)
+}
+
+fn synchsafe_value(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    Some(
+        ((u32::from(bytes[0] & 0x7f)) << 21)
+            | ((u32::from(bytes[1] & 0x7f)) << 14)
+            | ((u32::from(bytes[2] & 0x7f)) << 7)
+            | u32::from(bytes[3] & 0x7f),
+    )
+}
+
+fn unsynchronise_decode(data: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(data.len());
+    let mut index = 0usize;
+    while index < data.len() {
+        let byte = data[index];
+        output.push(byte);
+        if byte == 0xFF && data.get(index + 1) == Some(&0x00) {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    output
+}
+
+fn decode_id3_language(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 3 {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&bytes[..3]);
+    let trimmed = raw.trim_matches('\0').trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("xxx") {
+        return None;
+    }
+    if trimmed.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn decode_id3_text_bytes(bytes: &[u8], encoding: u8) -> Option<String> {
+    let text = match encoding {
+        0 => bytes.iter().map(|&byte| byte as char).collect::<String>(),
+        1 => decode_utf16(bytes, true),
+        2 => decode_utf16(bytes, false),
+        3 => String::from_utf8_lossy(bytes).into_owned(),
+        _ => return None,
+    };
+    clean_lyrics_text(text.trim_end_matches('\0'))
+}
+
+fn find_id3_terminator(data: &[u8], start: usize, encoding: u8) -> Option<usize> {
+    let step = if matches!(encoding, 1 | 2) { 2 } else { 1 };
+    let mut scan = start;
+    while scan.checked_add(step).is_some_and(|end| end <= data.len()) {
+        if data[scan..scan + step].iter().all(|&byte| byte == 0) {
+            return Some(scan + step);
+        }
+        scan += step;
+    }
+    None
+}
+
+fn looks_like_lyric_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.contains('\n')
+        || (trimmed.starts_with('[')
+            && trimmed
+                .as_bytes()
+                .get(1)
+                .is_some_and(|byte| byte.is_ascii_digit()))
+}
+
+fn parse_uslt_payload(payload: &[u8]) -> Result<(Option<String>, String), String> {
+    if payload.len() < 4 {
+        return Err("payload is too short".to_string());
+    }
+    let encoding = payload[0];
+    if encoding > 3 {
+        return Err(format!("unsupported text encoding {encoding}"));
+    }
+    let language = decode_id3_language(&payload[1..4]);
+    let lyric_start = match find_id3_terminator(payload, 4, encoding) {
+        Some(next) if next >= payload.len() => {
+            let before = decode_id3_text_bytes(&payload[4..next], encoding).unwrap_or_default();
+            if looks_like_lyric_text(&before) {
+                4
+            } else {
+                next
+            }
+        }
+        Some(next) => next,
+        None => 4,
+    };
+    let text = decode_id3_text_bytes(&payload[lyric_start..], encoding)
+        .ok_or_else(|| "lyrics text is empty or unreadable".to_string())?;
+    Ok((language, text))
+}
+
+fn parse_id3_lyrics_chunk(chunk: &[u8]) -> EmbeddedLyrics {
+    let mut lyrics = EmbeddedLyrics::default();
+    if chunk.len() < 10 {
+        lyrics.push_error("ID3 chunk is too short to contain a tag header".to_string());
+        return lyrics;
+    }
+    if &chunk[..3] != b"ID3" {
+        lyrics.push_error("ID3 chunk does not start with an ID3 header".to_string());
+        return lyrics;
+    }
+    let version = chunk[3];
+    if !(2..=4).contains(&version) {
+        lyrics.push_error(format!("Unsupported ID3v2 version 2.{version}"));
+        return lyrics;
+    }
+    let flags = chunk[5];
+    let declared_size = synchsafe_value(&chunk[6..10]).unwrap_or(0) as usize;
+    let body_end = 10usize
+        .checked_add(declared_size)
+        .map(|end| end.min(chunk.len()))
+        .unwrap_or(chunk.len());
+    let raw_body = &chunk[10..body_end];
+    let decoded_body = (flags & 0x80 != 0).then(|| unsynchronise_decode(raw_body));
+    let body = decoded_body.as_deref().unwrap_or(raw_body);
+
+    let mut pos = 0usize;
+    if flags & 0x40 != 0 && version >= 3 {
+        if body.len() < 4 {
+            lyrics.push_error("ID3 extended header is truncated".to_string());
+            return lyrics;
+        }
+        let skip = if version == 3 {
+            4usize.saturating_add(u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize)
+        } else {
+            synchsafe_value(&body[..4]).unwrap_or(4) as usize
+        };
+        if skip > body.len() {
+            lyrics.push_error("ID3 extended header exceeds the tag body".to_string());
+            return lyrics;
+        }
+        pos = skip;
+    }
+
+    let mut frame_count = 0usize;
+    while pos < body.len() {
+        frame_count += 1;
+        if frame_count > 10_000 {
+            lyrics.push_error("ID3 frame count exceeds the safety limit".to_string());
+            break;
+        }
+        if body[pos] == 0 {
+            break;
+        }
+        let (id_len, header_len) = if version == 2 {
+            (3usize, 6usize)
+        } else {
+            (4usize, 10usize)
+        };
+        if pos + header_len > body.len() {
+            lyrics.push_error("Truncated ID3 frame header".to_string());
+            break;
+        }
+        let id_bytes = &body[pos..pos + id_len];
+        if id_bytes.iter().any(|byte| !byte.is_ascii_alphanumeric()) {
+            lyrics.push_error("Malformed ID3 frame identifier".to_string());
+            break;
+        }
+        let id = String::from_utf8_lossy(id_bytes).to_ascii_uppercase();
+        let size = match version {
+            2 => {
+                ((body[pos + 3] as usize) << 16)
+                    | ((body[pos + 4] as usize) << 8)
+                    | body[pos + 5] as usize
+            }
+            3 => u32::from_be_bytes([body[pos + 4], body[pos + 5], body[pos + 6], body[pos + 7]])
+                as usize,
+            4 => synchsafe_value(&body[pos + 4..pos + 8]).unwrap_or(0) as usize,
+            _ => 0,
+        };
+        let format_flags = if version == 2 {
+            0u8
+        } else {
+            body[pos + header_len - 1]
+        };
+        pos += header_len;
+        let Some(frame_end) = pos.checked_add(size) else {
+            lyrics.push_error(format!("ID3 frame {id} has an invalid size"));
+            break;
+        };
+        if frame_end > body.len() {
+            lyrics.push_error(format!("ID3 frame {id} is truncated"));
+            break;
+        }
+        let raw_payload = &body[pos..frame_end];
+        pos = frame_end;
+
+        if !matches!(id.as_str(), "USLT" | "ULT" | "SYLT" | "SLT") {
+            continue;
+        }
+        lyrics.note_tag(&id);
+        if version == 3 && format_flags & 0x80 != 0 || version == 3 && format_flags & 0x40 != 0 {
+            lyrics.push_error(format!(
+                "ID3 frame {id} uses unsupported compression or encryption"
+            ));
+            continue;
+        }
+        if version == 4 && (format_flags & 0x08 != 0 || format_flags & 0x04 != 0) {
+            lyrics.push_error(format!(
+                "ID3 frame {id} uses unsupported compression or encryption"
+            ));
+            continue;
+        }
+        let mut payload_offset = 0usize;
+        if version == 3 && format_flags & 0x20 != 0 {
+            payload_offset += 1;
+        } else if version == 4 {
+            if format_flags & 0x40 != 0 {
+                payload_offset += 1;
+            }
+            if format_flags & 0x01 != 0 {
+                payload_offset += 4;
+            }
+        }
+        if payload_offset > raw_payload.len() {
+            lyrics.push_error(format!("ID3 frame {id} payload is truncated"));
+            continue;
+        }
+        let unflagged = &raw_payload[payload_offset..];
+        let unsynced =
+            (version == 4 && format_flags & 0x02 != 0).then(|| unsynchronise_decode(unflagged));
+        let payload = unsynced.as_deref().unwrap_or(unflagged);
+        match id.as_str() {
+            "USLT" | "ULT" => match parse_uslt_payload(payload) {
+                Ok((language, text)) => {
+                    if lyrics.language.is_none() {
+                        lyrics.language = language;
+                    }
+                    lyrics.push_unsynced(&id, &text);
+                }
+                Err(reason) => lyrics.push_error(format!("ID3 {id} frame: {reason}")),
+            },
+            "SYLT" | "SLT" => {
+                if payload.len() < 6 {
+                    lyrics.push_error(format!("ID3 {id} frame is too short"));
+                } else if payload[4] != 2 {
+                    lyrics.push_error(format!(
+                        "ID3 {id} frame uses unsupported timestamp format {}",
+                        payload[4]
+                    ));
+                } else {
+                    let (language, lines) = parse_sylt_frame(payload);
+                    if lyrics.language.is_none() {
+                        lyrics.language = language;
+                    }
+                    if lines.is_empty() {
+                        lyrics.push_error(format!(
+                            "ID3 {id} frame has no usable millisecond-timed lines"
+                        ));
+                    } else if lyrics.timed_lines.is_empty() {
+                        lyrics.timed_lines = lines;
+                        lyrics.timed_lines_tag = Some(id);
+                    } else {
+                        let mut merged = std::mem::take(&mut lyrics.timed_lines);
+                        for line in lines {
+                            if !merged.iter().any(|existing| {
+                                existing.time_ms == line.time_ms && existing.text == line.text
+                            }) {
+                                merged.push(line);
+                            }
+                        }
+                        merged.sort_by_key(|line| line.time_ms);
+                        lyrics.timed_lines = merged;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lyrics
 }
 
 /// Validated embedded artwork bytes and their detected image type.
@@ -1250,5 +1582,147 @@ mod tests {
         mpeg_timed[4] = 1;
         let (_, lines) = parse_sylt_frame(&mpeg_timed);
         assert!(lines.is_empty());
+    }
+
+    fn utf16le_with_bom(text: &str) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn uslt_utf16_spaces(lyrics: &str) -> Vec<u8> {
+        let mut payload = vec![1u8];
+        payload.extend_from_slice(b"   ");
+        payload.extend_from_slice(&[0xff, 0xfe, 0x00, 0x00]);
+        payload.extend_from_slice(&utf16le_with_bom(lyrics));
+        payload
+    }
+
+    fn sylt_utf8(entries: &[(u32, &str)]) -> Vec<u8> {
+        let mut payload = vec![3u8, b'e', b'n', b'g', 2, 1, 0];
+        for (time_ms, text) in entries {
+            payload.extend_from_slice(text.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&time_ms.to_be_bytes());
+        }
+        payload
+    }
+
+    #[test]
+    fn raw_id3_parser_extracts_real_world_utf16_uslt_with_space_language_and_multiple_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "my-music-player-wav-uslt-spaces-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("real-style.wav");
+        let first = "[00:00.98]প্রথম লাইন\n[00:09.96]Second line";
+        let second = "[00:03.00]Second USLT field";
+        let mut second_frame = vec![3u8, b'b', b'e', b'n', 0];
+        second_frame.extend_from_slice(second.as_bytes());
+        write_synthetic_wav_with_id3(
+            &path,
+            &[
+                id3v23_frame(b"USLT", &uslt_utf16_spaces(first)),
+                id3v23_frame(b"USLT", &second_frame),
+            ],
+        );
+        let lyrics = extract_embedded_lyrics(&path, "wav").unwrap();
+        assert!(lyrics.tag_errors.is_empty(), "{:?}", lyrics.tag_errors);
+        assert_eq!(lyrics.unsynced.len(), 2);
+        assert_eq!(lyrics.unsynced[0].tag, "USLT");
+        assert_eq!(lyrics.unsynced[0].text, first);
+        assert_eq!(lyrics.unsynced[1].text, second);
+        assert_eq!(lyrics.language.as_deref(), Some("ben"));
+
+        assert_eq!(
+            decode_utf16(b"H\0i\0", true),
+            "Hi",
+            "BOM-less UTF-16LE should be detected"
+        );
+        assert_eq!(decode_utf16(&[0x00, b'H', 0x00, b'i'], false), "Hi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_id3_parser_merges_sylt_frames_and_reports_unsupported_timestamp_format() {
+        let dir = std::env::temp_dir().join(format!(
+            "my-music-player-wav-sylt-multiple-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("multiple-sylt.wav");
+        let mut unsupported = sylt_utf8(&[(1000, "Ignored")]);
+        unsupported[4] = 1;
+        write_synthetic_wav_with_id3(
+            &path,
+            &[
+                id3v23_frame(b"SYLT", &sylt_utf8(&[(1000, "First"), (2500, "Third")])),
+                id3v23_frame(b"SYLT", &sylt_utf8(&[(1500, "Middle"), (1000, "First")])),
+                id3v23_frame(b"SYLT", &unsupported),
+            ],
+        );
+        let lyrics = extract_embedded_lyrics(&path, "wav").unwrap();
+        assert_eq!(
+            lyrics
+                .timed_lines
+                .iter()
+                .map(|line| (line.time_ms, line.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1000, "First"), (1500, "Middle"), (2500, "Third")]
+        );
+        assert!(lyrics
+            .tag_errors
+            .iter()
+            .any(|error| error.contains("unsupported timestamp format 1")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_id3_parser_reports_malformed_headers_and_truncation_without_panicking() {
+        assert!(parse_id3_lyrics_chunk(b"NO!").tag_errors[0].contains("too short"));
+        assert!(
+            parse_id3_lyrics_chunk(b"BAD\x03\x00\x00\x00\x00\x00\x00").tag_errors[0]
+                .contains("not start with an ID3 header")
+        );
+        let mut unsupported = b"ID3\x09\x00\x00\x00\x00\x00\x00".to_vec();
+        assert!(parse_id3_lyrics_chunk(&unsupported).tag_errors[0]
+            .contains("Unsupported ID3v2 version"));
+        unsupported[3] = 3;
+        unsupported[9] = 0x10;
+        unsupported.extend_from_slice(b"USLT");
+        let truncated = parse_id3_lyrics_chunk(&unsupported);
+        assert!(truncated
+            .tag_errors
+            .iter()
+            .any(|error| error.contains("Truncated ID3 frame header")));
+    }
+
+    #[test]
+    fn extracts_flac_alternate_lyric_tag_variations() {
+        let dir = std::env::temp_dir().join(format!(
+            "my-music-player-flac-alt-lyrics-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alt.flac");
+        write_synthetic_flac_with_comments(
+            &path,
+            &[
+                "LYRICS_SYNCED=[00:01.00]Alt synced",
+                "synchronized_lyrics=[00:02.00]Second synced",
+                "UNSYNCED_LYRICS=Plain alt value",
+            ],
+        );
+        let lyrics = extract_embedded_lyrics(&path, "flac").unwrap();
+        assert_eq!(lyrics.synced.len(), 2);
+        assert_eq!(lyrics.synced[0].tag, "LYRICS_SYNCED");
+        assert_eq!(lyrics.synced[1].tag, "synchronized_lyrics");
+        assert_eq!(lyrics.unsynced.len(), 1);
+        assert_eq!(lyrics.unsynced[0].tag, "UNSYNCED_LYRICS");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
