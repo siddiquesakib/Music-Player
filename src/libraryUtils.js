@@ -33,6 +33,24 @@ export function normalizeKey(value) {
   return normalizeText(value).toLocaleLowerCase();
 }
 
+export function artistKeyForTrack(track) {
+  if (!track || typeof track !== "object") return UNKNOWN_ARTIST_KEY;
+  const artistKey = normalizeKey(track.artist);
+  const albumArtistKey = normalizeKey(track.albumArtist);
+  return artistKey || albumArtistKey || UNKNOWN_ARTIST_KEY;
+}
+
+export function albumIdForTrack(track) {
+  if (!track || typeof track !== "object") return null;
+  const albumKey = normalizeKey(track.album);
+  if (!albumKey) return null;
+  const artistKey =
+    normalizeKey(track.albumArtist) ||
+    normalizeKey(track.artist) ||
+    UNKNOWN_ARTIST_KEY;
+  return `album:${albumKey}\0${artistKey}`;
+}
+
 export function extractYear(track) {
   if (Number.isFinite(track?.year) && track.year > 0) {
     return Math.trunc(track.year);
