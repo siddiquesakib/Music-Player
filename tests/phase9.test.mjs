@@ -139,7 +139,7 @@ test("keyboard shortcuts remain safe in text, slider, menu, dialog, and overlay 
   });
   assert.deepEqual(
     resolveShortcutCommand(event("ArrowRight", { ctrlKey: true })),
-    { type: "next-track" },
+    { type: "seek-forward" },
   );
   assert.deepEqual(
     resolveShortcutCommand(event("ArrowDown", { ctrlKey: true })),
