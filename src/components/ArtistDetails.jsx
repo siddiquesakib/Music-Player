@@ -18,12 +18,16 @@ function ArtistDetails({
   allSelected = false,
   someSelected = false,
   onSelectTrack,
+  onPlayTrack = null,
+  onOpenArtistTrack = null,
+  onOpenAlbumTrack = null,
   onToggleTrackSelection,
   onToggleSelectAll,
   onAddToQueue = null,
   onShowDetails,
 }) {
   if (!artist) return null;
+  const playArtistTrack = onPlayTrack ?? onSelectTrack;
 
   const totalDuration = formatTotalDuration(artist.totalDurationMs);
   const trackCountLabel = `${artist.trackCount} ${
@@ -67,7 +71,7 @@ function ArtistDetails({
               <button
                 type="button"
                 className="library-button library-button-primary"
-                onClick={() => onSelectTrack(artist.tracks[0])}
+                onClick={() => playArtistTrack?.(artist.tracks[0])}
                 title="Play this artist's tracks"
               >
                 Play artist
@@ -112,6 +116,9 @@ function ArtistDetails({
           someSelected={someSelected}
           trackActions={trackActions}
           onSelect={onSelectTrack}
+          onPlayTrack={onPlayTrack}
+          onOpenArtist={onOpenArtistTrack}
+          onOpenAlbum={onOpenAlbumTrack}
           onToggleSelect={onToggleTrackSelection}
           onToggleSelectAll={onToggleSelectAll}
           onShowDetails={onShowDetails}

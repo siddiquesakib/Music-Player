@@ -17,12 +17,16 @@ function AlbumDetails({
   allSelected = false,
   someSelected = false,
   onSelectTrack,
+  onPlayTrack = null,
+  onOpenArtistTrack = null,
+  onOpenAlbumTrack = null,
   onToggleTrackSelection,
   onToggleSelectAll,
   onAddToQueue = null,
   onShowDetails,
 }) {
   if (!album) return null;
+  const playAlbumTrack = onPlayTrack ?? onSelectTrack;
 
   const totalDuration = formatTotalDuration(album.totalDurationMs);
   const trackCountLabel = `${album.trackCount} ${
@@ -71,7 +75,7 @@ function AlbumDetails({
               <button
                 type="button"
                 className="library-button library-button-primary"
-                onClick={() => onSelectTrack(album.tracks[0])}
+                onClick={() => playAlbumTrack?.(album.tracks[0])}
                 title="Play this album from the first track"
               >
                 Play album
@@ -104,6 +108,9 @@ function AlbumDetails({
         someSelected={someSelected}
         trackActions={trackActions}
         onSelect={onSelectTrack}
+        onPlayTrack={onPlayTrack}
+        onOpenArtist={onOpenArtistTrack}
+        onOpenAlbum={onOpenAlbumTrack}
         onToggleSelect={onToggleTrackSelection}
         onToggleSelectAll={onToggleSelectAll}
         onShowDetails={onShowDetails}

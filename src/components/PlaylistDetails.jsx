@@ -19,6 +19,9 @@ function PlaylistDetails({
   onRename,
   onDelete,
   onSelectTrack,
+  onPlayTrack = null,
+  onOpenArtistTrack = null,
+  onOpenAlbumTrack = null,
   onToggleTrackSelection,
   onToggleSelectAll,
   onShowDetails,
@@ -106,6 +109,9 @@ function PlaylistDetails({
           someSelected={someSelected}
           trackActions={trackActions}
           onSelect={onSelectTrack}
+          onPlayTrack={onPlayTrack}
+          onOpenArtist={onOpenArtistTrack}
+          onOpenAlbum={onOpenAlbumTrack}
           onToggleSelect={onToggleTrackSelection}
           onToggleSelectAll={onToggleSelectAll}
           onShowDetails={onShowDetails}

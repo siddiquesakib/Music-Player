@@ -49,7 +49,10 @@ function TrackList({
   onSortChange = null,
   trackActions = null,
   onSelect,
+  onPlayTrack = null,
   onToggleSelect,
+  onOpenArtist = null,
+  onOpenAlbum = null,
   onToggleSelectAll,
   onShowDetails,
 }) {
@@ -149,7 +152,10 @@ function TrackList({
           }
           actions={trackActions}
           onSelect={onSelect}
+          onPlay={onPlayTrack}
           onToggleSelect={onToggleSelect}
+          onOpenArtist={onOpenArtist}
+          onOpenAlbum={onOpenAlbum}
           onShowDetails={onShowDetails}
         />
       ))}
