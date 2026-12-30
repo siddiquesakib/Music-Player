@@ -40,6 +40,22 @@ export function toggleAllTrackSelection(selectedIds, tracks) {
   return next;
 }
 
+export function nextFocusedTrackId(tracks, focusedId, direction) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return null;
+  const delta = Number(direction) < 0 ? -1 : 1;
+  const currentIndex = tracks.findIndex((track) => track?.id === focusedId);
+  if (currentIndex < 0) {
+    return delta > 0
+      ? tracks[0]?.id ?? null
+      : tracks[tracks.length - 1]?.id ?? null;
+  }
+  const nextIndex = Math.max(
+    0,
+    Math.min(tracks.length - 1, currentIndex + delta),
+  );
+  return tracks[nextIndex]?.id ?? null;
+}
+
 export function removeIdsFromSelection(selectedIds, trackIds) {
   const remove = new Set(trackIds);
   const next = selectedIds.filter((id) => !remove.has(id));
