@@ -18,6 +18,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::artwork::{self, ARTWORK_DIR_NAME};
 use crate::audio::decoder::TrackDecoder;
+use crate::audio::AudioErrorKind;
 use crate::metadata::{self, ExtractedMetadata};
 
 /// Emitted periodically while a library scan is running with [`ScanProgress`]
@@ -112,6 +113,10 @@ pub struct LibraryTrack {
     pub artwork_path: Option<String>,
     /// `ok`, `empty`, `error`, or `None` for rows not yet rescanned after migration.
     pub metadata_status: Option<String>,
+    /// True when the track metadata is preserved in SQLite but no selected
+    /// library folder currently links to it. Re-adding/rescanning the folder
+    /// restores availability using the same stable track row.
+    pub offline: bool,
 }
 
 /// Minimal track data needed to resolve and validate local lyrics.
@@ -154,12 +159,16 @@ pub struct AppSettings {
     pub lyrics_sync_step_ms: i64,
     pub lyrics_font_size: String,
     pub track_density: String,
+    /// Whole-interface webview zoom percentage (85..=125 in steps of 5).
+    pub ui_scale: u32,
 }
 
 const MAX_USER_LYRICS_CHARS: usize = 200_000;
 const MAX_LYRICS_SYNC_OFFSET_MS: i64 = 600_000;
 const DEFAULT_LYRICS_SYNC_STEP_MS: i64 = 100;
 const LYRICS_SYNC_STEPS_MS: &[i64] = &[500, 1000, 250, 100, 50];
+pub const DEFAULT_UI_SCALE_PERCENT: u32 = 100;
+const UI_SCALE_PERCENTS: &[u32] = &[85, 90, 95, 100, 105, 110, 115, 120, 125];
 const APP_SETTING_KEYS: &[&str] = &[
     "lyrics_auto_scroll",
     "lyrics_show_source",
@@ -167,13 +176,27 @@ const APP_SETTING_KEYS: &[&str] = &[
     "lyrics_sync_step_ms",
     "track_density",
     "lyrics_font_size",
+    "ui_scale",
 ];
+
+/// Categories used by scan diagnostics to distinguish excluded files.
+pub const SCAN_CATEGORY_ACCESS: &str = "access";
+pub const SCAN_CATEGORY_DECODING: &str = "decoding";
+pub const SCAN_CATEGORY_UNSUPPORTED_AUDIO: &str = "unsupported-audio";
+pub const SCAN_CATEGORY_OTHER_FILE: &str = "other-file";
+pub const SCAN_CATEGORY_DATABASE: &str = "database";
+pub const SCAN_CATEGORY_METADATA_FALLBACK: &str = "metadata-fallback";
 
 /// One file or directory that was skipped while scanning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanIssue {
+    /// Absolute path retained for internal diagnostics/legacy callers.
     pub path: String,
+    /// Path relative to the selected folder when possible; safe to show in UI.
+    pub relative_path: String,
+    /// One of the `SCAN_CATEGORY_*` values.
+    pub category: String,
     pub reason: String,
 }
 
@@ -194,11 +217,38 @@ pub struct ScanProgress {
 #[serde(rename_all = "camelCase")]
 pub struct ScanReport {
     pub folders_scanned: usize,
+    /// All regular files encountered during traversal.
     pub files_seen: u64,
+    /// Tracks successfully linked to selected folders in this scan.
     pub tracks_indexed: u64,
     pub skipped_count: u64,
-    /// Unreadable entries and unsupported files (capped at 200 entries; see
-    /// `skipped_count` for the exact total).
+    /// Files with any audio extension discovered (supported + unsupported).
+    pub total_audio_files: u64,
+    /// Supported FLAC/WAV files discovered.
+    pub supported_audio_files: u64,
+    /// Supported files not previously present in the database.
+    pub new_tracks: u64,
+    /// Supported files whose path matched an existing database track.
+    pub existing_tracks: u64,
+    /// Audio files with extensions outside the FLAC/WAV product scope.
+    pub unsupported_audio_files: u64,
+    /// Non-audio files (text, artwork, cue sheets, etc.).
+    pub other_excluded_files: u64,
+    /// Files/folders skipped due to permission/access errors.
+    pub access_errors: u64,
+    /// Supported FLAC/WAV files skipped due to decode/header errors.
+    pub decoding_errors: u64,
+    /// Supported files imported with safe filename fallback metadata.
+    pub metadata_fallback_tracks: u64,
+    /// Tracks skipped because SQLite insert/update failed.
+    pub database_errors: u64,
+    /// Per-file metadata parse issues for tracks imported with fallback data.
+    pub metadata_issues: Vec<ScanIssue>,
+    /// Active library track count after this scan.
+    pub active_tracks: u64,
+    /// Preserved offline track count after this scan.
+    pub offline_tracks: u64,
+    /// Excluded entries with reasons (capped at 200; see skipped_count/errors).
     pub skipped_files: Vec<ScanIssue>,
 }
 
@@ -222,6 +272,25 @@ pub struct Playlist {
     pub total_duration_ms: Option<u64>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistBulkAddItem {
+    pub playlist_id: i64,
+    pub name: String,
+    pub added: u64,
+    pub skipped_existing: u64,
+    pub track_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistBulkAddResult {
+    pub playlists: Vec<PlaylistBulkAddItem>,
+    pub added_entries: u64,
+    pub skipped_existing: u64,
+    pub selected_tracks: u64,
 }
 
 /// One entry in the persisted playback queue. `entry_id` is generated by the
@@ -297,6 +366,14 @@ struct ScannedTrack {
     codec: Option<String>,
     artwork_file: Option<String>,
     metadata_status: String,
+    metadata_error: Option<String>,
+    /// True when this path already existed in SQLite before this scan.
+    was_existing: bool,
+}
+
+struct TrackIndexError {
+    category: &'static str,
+    reason: String,
 }
 
 /// Previously indexed metadata used to skip re-extraction when a file's size
@@ -361,6 +438,8 @@ impl CachedTrack {
             codec: self.codec,
             artwork_file: self.artwork_file,
             metadata_status: self.metadata_status.unwrap_or_else(|| "ok".to_string()),
+            metadata_error: None,
+            was_existing: true,
         }
     }
 }
@@ -441,7 +520,13 @@ impl Library {
     pub fn library_file_status(&self) -> Result<LibraryFileStatus, String> {
         let conn = self.connect()?;
         let mut statement = conn
-            .prepare("SELECT path, file_name FROM tracks ORDER BY file_name COLLATE NOCASE, id")
+            .prepare(
+                "SELECT t.path, t.file_name FROM tracks t
+                  WHERE EXISTS (
+                      SELECT 1 FROM folder_tracks ft WHERE ft.track_id = t.id
+                  )
+                  ORDER BY t.file_name COLLATE NOCASE, t.id",
+            )
             .map_err(db_err)?;
         let rows = statement
             .query_map([], |row| {
@@ -951,24 +1036,23 @@ impl Library {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
     }
 
-    /// All unique indexed tracks belonging to at least one selected folder.
-    pub fn get_tracks(&self) -> Result<Vec<LibraryTrack>, String> {
+    fn query_tracks(&self, offline: bool) -> Result<Vec<LibraryTrack>, String> {
         let conn = self.connect()?;
         let artwork_dir = &self.artwork_dir;
-        let mut stmt = conn
-            .prepare(
-                "SELECT t.id, t.path, t.file_name, t.format, t.duration_ms, t.size_bytes,
-                        t.title, t.artist, t.album, t.album_artist, t.genre,
-                        t.track_number, t.disc_number, t.year, t.date,
-                        t.composer, t.comment, t.sample_rate, t.channels, t.bit_depth,
-                        t.codec, t.artwork_file, t.metadata_status
-                 FROM tracks t
-                 WHERE EXISTS (
-                     SELECT 1 FROM folder_tracks ft WHERE ft.track_id = t.id
-                 )
-                 ORDER BY t.file_name COLLATE NOCASE, t.path COLLATE NOCASE",
-            )
-            .map_err(db_err)?;
+        let membership = if offline { "NOT EXISTS" } else { "EXISTS" };
+        let sql = format!(
+            "SELECT t.id, t.path, t.file_name, t.format, t.duration_ms, t.size_bytes,
+                    t.title, t.artist, t.album, t.album_artist, t.genre,
+                    t.track_number, t.disc_number, t.year, t.date,
+                    t.composer, t.comment, t.sample_rate, t.channels, t.bit_depth,
+                    t.codec, t.artwork_file, t.metadata_status
+             FROM tracks t
+             WHERE {membership} (
+                 SELECT 1 FROM folder_tracks ft WHERE ft.track_id = t.id
+             )
+             ORDER BY t.file_name COLLATE NOCASE, t.path COLLATE NOCASE"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
         let rows = stmt
             .query_map([], |row| {
                 let duration_ms: Option<i64> = row.get(4)?;
@@ -1001,32 +1085,58 @@ impl Library {
                     codec: row.get(20)?,
                     artwork_path,
                     metadata_status: row.get(22)?,
+                    offline,
                 })
             })
             .map_err(db_err)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
     }
 
-    /// Remove a selected folder. Tracks that are still referenced by another
-    /// selected folder are kept; orphaned tracks are deleted.
+    /// All unique indexed tracks belonging to at least one selected folder.
+    pub fn get_tracks(&self) -> Result<Vec<LibraryTrack>, String> {
+        self.query_tracks(false)
+    }
+
+    /// Tracks preserved in SQLite whose folders are currently not selected.
+    /// They retain stable IDs, metadata, playlists, lyrics, offsets, and queue
+    /// references until a matching folder is added and rescanned.
+    pub fn get_offline_tracks(&self) -> Result<Vec<LibraryTrack>, String> {
+        self.query_tracks(true)
+    }
+
+    fn track_counts(&self) -> Result<(u64, u64), String> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT
+                 COALESCE(SUM(CASE WHEN EXISTS (
+                     SELECT 1 FROM folder_tracks ft WHERE ft.track_id = t.id
+                 ) THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN NOT EXISTS (
+                     SELECT 1 FROM folder_tracks ft WHERE ft.track_id = t.id
+                 ) THEN 1 ELSE 0 END), 0)
+             FROM tracks t",
+            [],
+            |row| {
+                let active: i64 = row.get(0)?;
+                let offline: i64 = row.get(1)?;
+                Ok((active.max(0) as u64, offline.max(0) as u64))
+            },
+        )
+        .map_err(db_err)
+    }
+
+    /// Remove a selected folder from the library index. The folder's
+    /// `folder_tracks` links are removed by cascade, but track rows are kept as
+    /// offline records so playlists, queue entries, user lyrics, offsets, and
+    /// metadata survive. Music files on disk are never touched.
     pub fn remove_folder(&self, folder_id: i64) -> Result<(), String> {
         let _guard = self
             .write_lock
             .lock()
             .map_err(|_| "library database lock poisoned".to_string())?;
-        let mut conn = self.connect()?;
-        let tx = conn.transaction().map_err(db_err)?;
-        tx.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM folders WHERE id = ?1", params![folder_id])
             .map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM tracks
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM folder_tracks ft WHERE ft.track_id = tracks.id
-             )",
-            [],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
         cleanup_orphaned_artwork_files(&conn, &self.artwork_dir);
         Ok(())
     }
@@ -1064,9 +1174,25 @@ impl Library {
             files_seen: 0,
             tracks_indexed: 0,
             skipped_count: 0,
+            total_audio_files: 0,
+            supported_audio_files: 0,
+            new_tracks: 0,
+            existing_tracks: 0,
+            unsupported_audio_files: 0,
+            other_excluded_files: 0,
+            access_errors: 0,
+            decoding_errors: 0,
+            metadata_fallback_tracks: 0,
+            database_errors: 0,
+            metadata_issues: Vec::new(),
+            active_tracks: 0,
+            offline_tracks: 0,
             skipped_files: Vec::new(),
         };
         if folders.is_empty() {
+            let (active, offline) = self.track_counts()?;
+            report.active_tracks = active;
+            report.offline_tracks = offline;
             return Ok(report);
         }
 
@@ -1089,9 +1215,9 @@ impl Library {
             // An inaccessible folder root (moved folder, disconnected storage,
             // permission failure) must never prune existing library entries.
             if let Some(scanned) = scanned {
-                if self.replace_folder_tracks(folder.id, &scanned)? {
-                    progress.tracks_indexed += scanned.len() as u64;
-                }
+                let linked =
+                    self.replace_folder_tracks(folder.id, &folder.path, &scanned, &mut report)?;
+                progress.tracks_indexed += linked;
             }
             progress.folders_scanned += 1;
             emit(&progress, true);
@@ -1101,10 +1227,13 @@ impl Library {
             eprintln!("failed to clean up orphaned artwork: {err}");
         }
 
+        let (active, offline) = self.track_counts()?;
         report.folders_scanned = progress.folders_scanned;
         report.files_seen = progress.files_seen;
         report.tracks_indexed = progress.tracks_indexed;
         report.skipped_count = progress.skipped_count;
+        report.active_tracks = active;
+        report.offline_tracks = offline;
         Ok(report)
     }
 
@@ -1128,9 +1257,12 @@ impl Library {
             Ok(canonical) => {
                 if let Err(err) = fs::read_dir(&root) {
                     progress.skipped_count += 1;
-                    record_skipped(
+                    report.access_errors += 1;
+                    record_issue(
                         &mut report.skipped_files,
                         folder.path.clone(),
+                        relative_path_for(&folder.path, &root),
+                        SCAN_CATEGORY_ACCESS,
                         format!("cannot read music folder (existing entries preserved): {err}"),
                     );
                     return None;
@@ -1140,9 +1272,12 @@ impl Library {
             }
             Err(err) => {
                 progress.skipped_count += 1;
-                record_skipped(
+                report.access_errors += 1;
+                record_issue(
                     &mut report.skipped_files,
                     folder.path.clone(),
+                    relative_path_for(&folder.path, &root),
+                    SCAN_CATEGORY_ACCESS,
                     format!("cannot open music folder (existing entries preserved): {err}"),
                 );
                 return None;
@@ -1154,9 +1289,12 @@ impl Library {
                 Ok(entries) => entries,
                 Err(err) => {
                     progress.skipped_count += 1;
-                    record_skipped(
+                    report.access_errors += 1;
+                    record_issue(
                         &mut report.skipped_files,
                         path_to_display(&dir),
+                        relative_path_for(&folder.path, &dir),
+                        SCAN_CATEGORY_ACCESS,
                         format!("cannot read folder: {err}"),
                     );
                     continue;
@@ -1168,9 +1306,12 @@ impl Library {
                     Ok(entry) => entry,
                     Err(err) => {
                         progress.skipped_count += 1;
-                        record_skipped(
+                        report.access_errors += 1;
+                        record_issue(
                             &mut report.skipped_files,
                             path_to_display(&dir),
+                            relative_path_for(&folder.path, &dir),
+                            SCAN_CATEGORY_ACCESS,
                             format!("cannot read folder entry: {err}"),
                         );
                         continue;
@@ -1181,9 +1322,12 @@ impl Library {
                     Ok(file_type) => file_type,
                     Err(err) => {
                         progress.skipped_count += 1;
-                        record_skipped(
+                        report.access_errors += 1;
+                        record_issue(
                             &mut report.skipped_files,
                             path_to_display(&path),
+                            relative_path_for(&folder.path, &path),
+                            SCAN_CATEGORY_ACCESS,
                             format!("cannot inspect entry: {err}"),
                         );
                         emit(progress, false);
@@ -1202,9 +1346,12 @@ impl Library {
                         }
                         Err(err) => {
                             progress.skipped_count += 1;
-                            record_skipped(
+                            report.access_errors += 1;
+                            record_issue(
                                 &mut report.skipped_files,
                                 path_to_display(&path),
+                                relative_path_for(&folder.path, &path),
+                                SCAN_CATEGORY_ACCESS,
                                 format!("cannot resolve folder: {err}"),
                             );
                         }
@@ -1217,9 +1364,12 @@ impl Library {
                     Ok(metadata) => metadata,
                     Err(err) => {
                         progress.skipped_count += 1;
-                        record_skipped(
+                        report.access_errors += 1;
+                        record_issue(
                             &mut report.skipped_files,
                             path_to_display(&path),
+                            relative_path_for(&folder.path, &path),
+                            SCAN_CATEGORY_ACCESS,
                             format!("cannot read file or folder: {err}"),
                         );
                         emit(progress, false);
@@ -1228,37 +1378,92 @@ impl Library {
                 };
                 if metadata.is_dir() {
                     // Symlink pointing to a directory: skip without following.
+                    progress.skipped_count += 1;
+                    report.other_excluded_files += 1;
+                    record_issue(
+                        &mut report.skipped_files,
+                        path_to_display(&path),
+                        relative_path_for(&folder.path, &path),
+                        SCAN_CATEGORY_OTHER_FILE,
+                        "symlinked directory is not followed".to_string(),
+                    );
                     continue;
                 }
                 if !metadata.is_file() {
                     // Sockets, FIFOs, device nodes, etc.
+                    progress.skipped_count += 1;
+                    report.other_excluded_files += 1;
+                    record_issue(
+                        &mut report.skipped_files,
+                        path_to_display(&path),
+                        relative_path_for(&folder.path, &path),
+                        SCAN_CATEGORY_OTHER_FILE,
+                        "not a regular file".to_string(),
+                    );
                     continue;
                 }
 
                 progress.files_seen += 1;
+                let relative_path = relative_path_for(&folder.path, &path);
                 match audio_format_from_path(&path) {
                     Some(format) => {
+                        report.supported_audio_files += 1;
+                        report.total_audio_files += 1;
                         match index_track(&path, format, metadata.len(), &self.artwork_dir, cache) {
                             Ok(track) => scanned.push(track),
-                            Err(reason) => {
+                            Err(err) => {
                                 progress.skipped_count += 1;
-                                record_skipped(
+                                if err.category == SCAN_CATEGORY_ACCESS {
+                                    report.access_errors += 1;
+                                } else {
+                                    report.decoding_errors += 1;
+                                }
+                                record_issue(
                                     &mut report.skipped_files,
                                     path_to_display(&path),
-                                    reason,
+                                    relative_path,
+                                    err.category,
+                                    err.reason,
                                 );
                             }
                         }
                     }
                     None => {
                         progress.skipped_count += 1;
-                        let reason = match path.extension().and_then(|ext| ext.to_str()) {
-                            Some(ext) if !ext.is_empty() => {
-                                format!("unsupported file type (.{ext})")
-                            }
-                            _ => "unsupported file type".to_string(),
-                        };
-                        record_skipped(&mut report.skipped_files, path_to_display(&path), reason);
+                        let extension = path.extension().and_then(|ext| ext.to_str());
+                        if is_audio_extension(&path) {
+                            report.total_audio_files += 1;
+                            report.unsupported_audio_files += 1;
+                            let reason = match extension {
+                                Some(ext) if !ext.is_empty() => format!(
+                                    "unsupported audio format (.{ext}); supported formats are FLAC and WAV"
+                                ),
+                                _ => "unsupported audio format; supported formats are FLAC and WAV"
+                                    .to_string(),
+                            };
+                            record_issue(
+                                &mut report.skipped_files,
+                                path_to_display(&path),
+                                relative_path,
+                                SCAN_CATEGORY_UNSUPPORTED_AUDIO,
+                                reason,
+                            );
+                        } else {
+                            report.other_excluded_files += 1;
+                            let reason = match extension {
+                                Some(ext) if !ext.is_empty() => {
+                                    format!("unsupported file type (.{ext})")
+                                }
+                                _ => "unsupported file type".to_string(),
+                            };
+                            record_issue(
+                                &mut report.skipped_files,
+                                path_to_display(&path),
+                                relative_path,
+                                SCAN_CATEGORY_OTHER_FILE,
+                                reason,
+                            );
+                        }
                     }
                 }
                 emit(progress, false);
@@ -1268,14 +1473,18 @@ impl Library {
         Some(scanned)
     }
 
-    /// Replace the tracks linked to `folder_id` inside one transaction, upsert
-    /// track rows by unique path, and drop tracks owned by no folder. Returns
-    /// `false` when the folder was removed while the scan was running.
+    /// Replace the tracks linked to `folder_id` inside one transaction and
+    /// upsert track rows by unique path. Existing track rows keep their stable
+    /// row IDs; tracks no longer linked to any folder remain as offline records
+    /// instead of being deleted. Returns `false` when the folder was removed
+    /// while the scan was running.
     fn replace_folder_tracks(
         &self,
         folder_id: i64,
+        folder_path: &str,
         tracks: &[ScannedTrack],
-    ) -> Result<bool, String> {
+        report: &mut ScanReport,
+    ) -> Result<u64, String> {
         let _guard = self
             .write_lock
             .lock()
@@ -1292,7 +1501,7 @@ impl Library {
             .map_err(db_err)?;
         if !folder_exists {
             tx.commit().map_err(db_err)?;
-            return Ok(false);
+            return Ok(0);
         }
 
         let now = unix_time_ms();
@@ -1306,7 +1515,7 @@ impl Library {
             let sample_rate = track.sample_rate.map(i64::from);
             let channels = track.channels.map(i64::from);
             let bit_depth = track.bit_depth.map(i64::from);
-            tx.execute(
+            let execute_result = tx.execute(
                 "INSERT INTO tracks (
                      path, file_name, format, duration_ms, size_bytes, updated_at,
                      title, artist, album, album_artist, genre, track_number, disc_number,
@@ -1369,15 +1578,39 @@ impl Library {
                     &track.metadata_status,
                     track.file_modified_ms,
                 ],
-            )
-            .map_err(db_err)?;
-            let track_id: i64 = tx
-                .query_row(
-                    "SELECT id FROM tracks WHERE path = ?1",
-                    params![&track.path],
-                    |row| row.get(0),
-                )
-                .map_err(db_err)?;
+            );
+            if let Err(err) = execute_result {
+                progress_database_failure(report, folder_path, track, err);
+                continue;
+            }
+            let track_id: i64 = match tx.query_row(
+                "SELECT id FROM tracks WHERE path = ?1",
+                params![&track.path],
+                |row| row.get(0),
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    progress_database_failure(report, folder_path, track, err);
+                    continue;
+                }
+            };
+            if track.was_existing {
+                report.existing_tracks += 1;
+            } else {
+                report.new_tracks += 1;
+            }
+            if track.metadata_status == "error" || track.metadata_error.is_some() {
+                report.metadata_fallback_tracks += 1;
+                record_issue(
+                    &mut report.metadata_issues,
+                    track.path.clone(),
+                    relative_path_for(folder_path, Path::new(&track.path)),
+                    SCAN_CATEGORY_METADATA_FALLBACK,
+                    track.metadata_error.clone().unwrap_or_else(|| {
+                        "metadata parsing failed; imported with filename fallback".to_string()
+                    }),
+                );
+            }
             track_ids.push(track_id);
         }
 
@@ -1394,16 +1627,10 @@ impl Library {
             )
             .map_err(db_err)?;
         }
-        tx.execute(
-            "DELETE FROM tracks
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM folder_tracks ft WHERE ft.track_id = tracks.id
-             )",
-            [],
-        )
-        .map_err(db_err)?;
+        // Do not delete unlinked tracks here: preserving the row keeps stable
+        // track IDs for playlist/queue/lyrics recovery when the folder returns.
         tx.commit().map_err(db_err)?;
-        Ok(true)
+        Ok(track_ids.len() as u64)
     }
 
     fn load_track_cache(&self) -> Result<HashMap<String, CachedTrack>, String> {
@@ -1645,6 +1872,135 @@ impl Library {
         fetch_playlist_summary(&conn, playlist_id)
     }
 
+    /// Add selected tracks to one or more playlists atomically. Existing
+    /// membership is skipped without duplicating rows; new tracks are appended
+    /// to each playlist in the caller's selected order.
+    pub fn add_tracks_to_playlists(
+        &self,
+        playlist_ids: &[i64],
+        track_ids: &[i64],
+    ) -> Result<PlaylistBulkAddResult, String> {
+        if playlist_ids.is_empty() {
+            return Err("select at least one playlist".to_string());
+        }
+        if track_ids.is_empty() {
+            return Err("select at least one track".to_string());
+        }
+        let mut unique_playlists = Vec::new();
+        for id in playlist_ids {
+            if !unique_playlists.contains(id) {
+                unique_playlists.push(*id);
+            }
+        }
+        let mut unique_tracks = Vec::new();
+        for id in track_ids {
+            if !unique_tracks.contains(id) {
+                unique_tracks.push(*id);
+            }
+        }
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "library database lock poisoned".to_string())?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction().map_err(db_err)?;
+
+        for track_id in &unique_tracks {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tracks WHERE id = ?1)",
+                    params![track_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if !exists {
+                return Err("one of the selected tracks is not in the library".to_string());
+            }
+        }
+
+        let mut results = Vec::with_capacity(unique_playlists.len());
+        let now = unix_time_ms();
+        let mut total_added = 0u64;
+        let mut total_skipped = 0u64;
+        for playlist_id in unique_playlists {
+            let playlist_name: Option<String> = tx
+                .query_row(
+                    "SELECT name FROM playlists WHERE id = ?1",
+                    params![playlist_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(playlist_name) = playlist_name else {
+                return Err("one of the selected playlists no longer exists".to_string());
+            };
+
+            let mut present = HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?1")
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![playlist_id], |row| row.get::<_, i64>(0))
+                    .map_err(db_err)?;
+                for row in rows {
+                    present.insert(row.map_err(db_err)?);
+                }
+            }
+            let mut next_position: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(position), -1) + 1
+                       FROM playlist_tracks
+                      WHERE playlist_id = ?1",
+                    params![playlist_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+
+            let mut added = 0u64;
+            let mut skipped = 0u64;
+            for track_id in &unique_tracks {
+                if present.contains(track_id) {
+                    skipped += 1;
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO playlist_tracks (playlist_id, track_id, position)
+                     VALUES (?1, ?2, ?3)",
+                    params![playlist_id, track_id, next_position],
+                )
+                .map_err(db_err)?;
+                present.insert(*track_id);
+                next_position += 1;
+                added += 1;
+            }
+            if added > 0 {
+                tx.execute(
+                    "UPDATE playlists SET updated_at = ?1 WHERE id = ?2",
+                    params![now, playlist_id],
+                )
+                .map_err(db_err)?;
+            }
+            total_added += added;
+            total_skipped += skipped;
+            results.push(PlaylistBulkAddItem {
+                playlist_id,
+                name: playlist_name,
+                added,
+                skipped_existing: skipped,
+                track_count: present.len() as u64,
+            });
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(PlaylistBulkAddResult {
+            playlists: results,
+            added_entries: total_added,
+            skipped_existing: total_skipped,
+            selected_tracks: unique_tracks.len() as u64,
+        })
+    }
+
     pub fn remove_track_from_playlist(
         &self,
         playlist_id: i64,
@@ -1805,6 +2161,9 @@ impl Library {
                    FROM tracks t
                    LEFT JOIN user_lyrics u ON u.track_id = t.id
                    LEFT JOIN lyrics_sync_offsets o ON o.track_id = t.id
+                  WHERE EXISTS (
+                      SELECT 1 FROM folder_tracks ft WHERE ft.track_id = t.id
+                  )
                   ORDER BY t.id",
             )
             .map_err(db_err)?;
@@ -1996,6 +2355,10 @@ impl Library {
             _ => "comfortable",
         }
         .to_string();
+        let ui_scale = get_setting(&conn, "ui_scale")?
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|value| UI_SCALE_PERCENTS.contains(value))
+            .unwrap_or(DEFAULT_UI_SCALE_PERCENT);
         Ok(AppSettings {
             lyrics_auto_scroll: auto_scroll,
             lyrics_show_source: show_source,
@@ -2003,6 +2366,7 @@ impl Library {
             lyrics_sync_step_ms: sync_step,
             lyrics_font_size: font_size,
             track_density,
+            ui_scale,
         })
     }
 
@@ -2050,6 +2414,23 @@ impl Library {
                     return Err("track_density must be comfortable or compact".to_string());
                 }
             },
+            "ui_scale" => {
+                let parsed = value
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "ui_scale must be an integer percentage".to_string())?;
+                if !UI_SCALE_PERCENTS.contains(&parsed) {
+                    return Err(format!(
+                        "ui_scale must be one of {}",
+                        UI_SCALE_PERCENTS
+                            .iter()
+                            .map(|value| value.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                parsed.to_string()
+            }
             _ => return Err(format!("unsupported setting key: {key}")),
         };
         let _guard = self
@@ -2497,26 +2878,64 @@ fn audio_format_from_path(path: &Path) -> Option<&'static str> {
     }
 }
 
+fn is_audio_extension(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "flac"
+            | "wav"
+            | "mp3"
+            | "m4a"
+            | "m4b"
+            | "aac"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "wma"
+            | "aiff"
+            | "aif"
+            | "alac"
+            | "ape"
+            | "wv"
+            | "dsf"
+            | "dff"
+            | "mka"
+            | "ac3"
+            | "amr"
+    )
+}
+
 fn index_track(
     path: &Path,
     format: &'static str,
     size_bytes: u64,
     artwork_dir: &Path,
     cache: &HashMap<String, CachedTrack>,
-) -> Result<ScannedTrack, String> {
-    let canonical =
-        fs::canonicalize(path).map_err(|err| format!("cannot resolve audio file: {err}"))?;
-    let canonical_str = path_to_string(&canonical)?;
+) -> Result<ScannedTrack, TrackIndexError> {
+    let canonical = fs::canonicalize(path).map_err(|err| TrackIndexError {
+        category: SCAN_CATEGORY_ACCESS,
+        reason: format!("cannot resolve audio file: {err}"),
+    })?;
+    let canonical_str = path_to_string(&canonical).map_err(|reason| TrackIndexError {
+        category: SCAN_CATEGORY_ACCESS,
+        reason,
+    })?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .or_else(|| canonical.file_name().and_then(|name| name.to_str()))
         .map(str::to_owned)
-        .ok_or_else(|| "file name is not valid UTF-8".to_string())?;
+        .ok_or_else(|| TrackIndexError {
+            category: SCAN_CATEGORY_ACCESS,
+            reason: "file name is not valid UTF-8".to_string(),
+        })?;
     let modified_ms = fs::metadata(&canonical)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
         .and_then(system_time_to_ms);
+    let was_existing = cache.contains_key(&canonical_str);
 
     if let Some(cached) = cache.get(&canonical_str) {
         if cached.is_reusable(size_bytes, modified_ms) {
@@ -2529,24 +2948,40 @@ fn index_track(
     // Opening with the existing decoder validates the header with the same
     // parser used for playback and yields the stream properties. Nothing is
     // decoded here and the file is opened read-only.
-    let decoder =
-        TrackDecoder::open(&canonical).map_err(|err| format!("cannot index audio file: {err}"))?;
+    let decoder = TrackDecoder::open(&canonical).map_err(|err| {
+        let category = match err.kind {
+            AudioErrorKind::FileNotFound | AudioErrorKind::PermissionDenied => SCAN_CATEGORY_ACCESS,
+            _ => SCAN_CATEGORY_DECODING,
+        };
+        TrackIndexError {
+            category,
+            reason: format!("cannot index audio file: {}", err.message),
+        }
+    })?;
     let info = decoder.info().clone();
     drop(decoder);
 
     // Metadata errors are non-fatal: the track is still indexed with its
-    // technical properties so one malformed tag block never aborts a scan.
-    let (extracted, metadata_status) = match metadata::extract_file_metadata(&canonical, format) {
-        Ok(metadata) => {
-            let status = if metadata.has_content() {
-                "ok"
-            } else {
-                "empty"
-            };
-            (metadata, status.to_string())
-        }
-        Err(_) => (ExtractedMetadata::default(), "error".to_string()),
-    };
+    // technical properties and filename fallback so one malformed tag block
+    // never removes a supported audio file from the library.
+    let (extracted, metadata_status, metadata_error) =
+        match metadata::extract_file_metadata(&canonical, format) {
+            Ok(metadata) => {
+                let status = if metadata.has_content() {
+                    "ok"
+                } else {
+                    "empty"
+                };
+                (metadata, status.to_string(), None)
+            }
+            Err(err) => (
+                ExtractedMetadata::default(),
+                "error".to_string(),
+                Some(format!(
+                    "metadata parsing failed; imported with filename fallback: {err}"
+                )),
+            ),
+        };
 
     let artwork_file = extracted
         .artwork
@@ -2582,6 +3017,8 @@ fn index_track(
         codec,
         artwork_file,
         metadata_status,
+        metadata_error,
+        was_existing,
     })
 }
 
@@ -2629,10 +3066,51 @@ fn cleanup_orphaned_artwork_files(conn: &Connection, artwork_dir: &Path) {
     }
 }
 
-fn record_skipped(skipped_files: &mut Vec<ScanIssue>, path: String, reason: String) {
-    if skipped_files.len() < MAX_REPORTED_SKIPPED {
-        skipped_files.push(ScanIssue { path, reason });
+fn record_issue(
+    issues: &mut Vec<ScanIssue>,
+    path: String,
+    relative_path: String,
+    category: &'static str,
+    reason: String,
+) {
+    if issues.len() < MAX_REPORTED_SKIPPED {
+        issues.push(ScanIssue {
+            path,
+            relative_path,
+            category: category.to_string(),
+            reason,
+        });
     }
+}
+
+fn progress_database_failure(
+    report: &mut ScanReport,
+    folder_path: &str,
+    track: &ScannedTrack,
+    err: rusqlite::Error,
+) {
+    report.database_errors += 1;
+    report.skipped_count += 1;
+    record_issue(
+        &mut report.skipped_files,
+        track.path.clone(),
+        relative_path_for(folder_path, Path::new(&track.path)),
+        SCAN_CATEGORY_DATABASE,
+        format!("database insert/update failed: {err}"),
+    );
+}
+
+fn relative_path_for(folder_path: &str, path: &Path) -> String {
+    let root = Path::new(folder_path);
+    if let Ok(relative) = path.strip_prefix(root) {
+        if !relative.as_os_str().is_empty() {
+            return path_to_display(relative);
+        }
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path_to_display(path))
 }
 
 fn path_to_string(path: &Path) -> Result<String, String> {
@@ -3369,7 +3847,7 @@ mod tests {
     }
 
     #[test]
-    fn cleans_up_orphaned_artwork_without_deleting_shared_references() {
+    fn retains_artwork_for_offline_tracks_and_cleans_only_unreferenced_files() {
         let dir = TestDir::new("art-cleanup");
         let music = dir.path().join("music");
         fs::create_dir_all(&music).unwrap();
@@ -3419,25 +3897,46 @@ mod tests {
         assert_ne!(art_a, art_c);
         assert_eq!(artwork_entry_count(&dir), 2);
 
-        // Removing one of two tracks sharing artwork keeps the shared file.
+        // Removing one of two tracks sharing artwork keeps the shared file and
+        // preserves the disappeared track as an offline record.
         fs::remove_file(&file_a).unwrap();
         library.scan_with_progress(|_| {}).unwrap();
         assert_eq!(library.get_tracks().unwrap().len(), 2);
+        let offline = library.get_offline_tracks().unwrap();
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].file_name, "a.wav");
+        assert!(offline[0].offline);
+        assert_eq!(offline[0].artwork_path.as_deref(), Some(art_a.as_str()));
         assert!(Path::new(&art_a).is_file());
         assert!(Path::new(&art_c).is_file());
         assert_eq!(artwork_entry_count(&dir), 2);
 
-        // Removing the last reference deletes only the orphaned file.
+        // Removing the second track sharing that artwork still preserves both
+        // offline metadata records and the shared artwork file.
         fs::remove_file(&file_b).unwrap();
         library.scan_with_progress(|_| {}).unwrap();
-        assert!(!Path::new(&art_a).exists());
+        assert_eq!(library.get_tracks().unwrap().len(), 1);
+        assert_eq!(library.get_offline_tracks().unwrap().len(), 2);
+        assert!(Path::new(&art_a).is_file());
         assert!(Path::new(&art_c).is_file());
-        assert_eq!(artwork_entry_count(&dir), 1);
+        assert_eq!(artwork_entry_count(&dir), 2);
 
-        // Removing the folder prunes the remaining track and artwork.
+        // Artwork not referenced by any preserved track row is still cleaned.
+        let artwork_dir = dir.path().join(ARTWORK_DIR_NAME);
+        let unreferenced = artwork_dir.join(format!("{}.png", "0".repeat(32)));
+        fs::write(&unreferenced, &png).unwrap();
+        library.scan_with_progress(|_| {}).unwrap();
+        assert!(!unreferenced.exists());
+        assert_eq!(artwork_entry_count(&dir), 2);
+
+        // Removing the folder keeps offline track metadata and its artwork for
+        // playlist restoration; only active browsing becomes empty.
         library.remove_folder(folder.id).unwrap();
         assert!(library.get_tracks().unwrap().is_empty());
-        assert_eq!(artwork_entry_count(&dir), 0);
+        assert_eq!(library.get_offline_tracks().unwrap().len(), 3);
+        assert!(Path::new(&art_a).is_file());
+        assert!(Path::new(&art_c).is_file());
+        assert_eq!(artwork_entry_count(&dir), 2);
     }
 
     #[test]
@@ -3669,7 +4168,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_library_tracks_cleans_playlist_and_queue_references() {
+    fn removing_files_and_folders_preserves_playlist_queue_and_lyrics_as_offline() {
         let dir = TestDir::new("track-cascade");
         let music = dir.path().join("music");
         fs::create_dir_all(&music).unwrap();
@@ -3696,61 +4195,77 @@ mod tests {
         let playlist = library.create_playlist("Mixed").unwrap();
         library.add_track_to_playlist(playlist.id, id_a).unwrap();
         library.add_track_to_playlist(playlist.id, id_b).unwrap();
-
         library
-            .save_queue_state(&QueueState {
-                entries: vec![
-                    QueueEntry {
-                        entry_id: "qa".to_string(),
-                        track_id: id_a,
-                    },
-                    QueueEntry {
-                        entry_id: "qb".to_string(),
-                        track_id: id_b,
-                    },
-                    QueueEntry {
-                        entry_id: "qa2".to_string(),
-                        track_id: id_a,
-                    },
-                ],
-                current_entry_id: Some("qa2".to_string()),
-                shuffle: true,
-                repeat_mode: "all".to_string(),
-                play_order: vec!["qa2".to_string(), "qb".to_string(), "qa".to_string()],
-                revision: 0,
-            })
+            .save_user_lyrics(id_a, "[00:01.00]Offline lyric", true, Some("a.lrc"))
             .unwrap();
+        library.save_lyrics_sync_offset(id_a, -180).unwrap();
 
-        // Removing one file and rescanning cascades through both playlist and
-        // queue references for that track.
+        let saved_queue = QueueState {
+            entries: vec![
+                QueueEntry {
+                    entry_id: "qa".to_string(),
+                    track_id: id_a,
+                },
+                QueueEntry {
+                    entry_id: "qb".to_string(),
+                    track_id: id_b,
+                },
+                QueueEntry {
+                    entry_id: "qa2".to_string(),
+                    track_id: id_a,
+                },
+            ],
+            current_entry_id: Some("qa2".to_string()),
+            shuffle: true,
+            repeat_mode: "all".to_string(),
+            play_order: vec!["qa2".to_string(), "qb".to_string(), "qa".to_string()],
+            revision: 0,
+        };
+        library.save_queue_state(&saved_queue).unwrap();
+
+        // Removing one file and rescanning keeps its track row, playlist order,
+        // queue entries, user lyrics, and offset as an offline record.
         fs::remove_file(&file_a).unwrap();
         library.scan_with_progress(|_| {}).unwrap();
         assert_eq!(
             library.get_playlist_track_ids(playlist.id).unwrap(),
-            vec![id_b]
+            vec![id_a, id_b]
         );
         let summaries = library.get_playlists().unwrap();
-        assert_eq!(summaries[0].track_count, 1);
+        assert_eq!(summaries[0].track_count, 2);
+        let offline = library.get_offline_tracks().unwrap();
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].id, id_a);
+        assert_eq!(offline[0].file_name, "a.wav");
+        assert!(offline[0].offline);
+        assert_eq!(library.get_queue_state().unwrap(), saved_queue);
+        assert_eq!(
+            library.get_user_lyrics(id_a).unwrap().unwrap().text,
+            "[00:01.00]Offline lyric"
+        );
+        assert_eq!(library.get_lyrics_sync_offset(id_a).unwrap(), -180);
+        // Coverage scans active library rows only while direct track data
+        // remains available for offline playlist tracks.
+        assert_eq!(library.get_all_track_lyrics_source_data().unwrap().len(), 1);
+        assert!(library
+            .get_track_lyrics_source_data(id_a)
+            .unwrap()
+            .is_some());
 
-        let queue = library.get_queue_state().unwrap();
-        assert_eq!(queue.entries.len(), 1);
-        assert_eq!(queue.entries[0].entry_id, "qb");
-        assert_eq!(queue.entries[0].track_id, id_b);
-        assert_eq!(queue.current_entry_id, None);
-        assert_eq!(queue.play_order, vec!["qb".to_string()]);
-
-        // Removing the remaining folder prunes the last track reference but
-        // preserves the empty playlist itself.
+        // Removing the remaining folder keeps every playlist/queue/lyric row.
         let folder_id = library.get_folders().unwrap()[0].id;
         library.remove_folder(folder_id).unwrap();
-        assert!(library
-            .get_playlist_track_ids(playlist.id)
-            .unwrap()
-            .is_empty());
-        assert_eq!(library.get_playlists().unwrap()[0].track_count, 0);
-        let queue = library.get_queue_state().unwrap();
-        assert!(queue.entries.is_empty());
-        assert_eq!(queue.current_entry_id, None);
+        assert!(library.get_tracks().unwrap().is_empty());
+        assert_eq!(library.get_offline_tracks().unwrap().len(), 2);
+        assert_eq!(
+            library.get_playlist_track_ids(playlist.id).unwrap(),
+            vec![id_a, id_b]
+        );
+        assert_eq!(library.get_playlists().unwrap()[0].track_count, 2);
+        assert_eq!(library.get_queue_state().unwrap(), saved_queue);
+        assert!(library.get_user_lyrics(id_a).unwrap().is_some());
+        assert_eq!(library.get_lyrics_sync_offset(id_a).unwrap(), -180);
+        assert!(file_b.is_file());
     }
 
     #[test]
@@ -4133,7 +4648,7 @@ mod tests {
     }
 
     #[test]
-    fn user_lyrics_crud_offsets_persist_and_cascade_on_track_removal() {
+    fn user_lyrics_crud_offsets_persist_across_offline_and_rescan() {
         let (dir, library, ids) = library_with_test_tracks("user-lyrics", 2);
         assert_eq!(ids.len(), 2);
 
@@ -4184,6 +4699,7 @@ mod tests {
         assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), -600_000);
         reopened.save_lyrics_sync_offset(ids[0], 0).unwrap();
         assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 0);
+        reopened.save_lyrics_sync_offset(ids[0], 321).unwrap();
 
         // A second track keeps independent data.
         reopened
@@ -4191,7 +4707,8 @@ mod tests {
             .unwrap();
         reopened.save_lyrics_sync_offset(ids[1], 120).unwrap();
 
-        // Deleting the first music file cascades its user lyrics and offset.
+        // Removing the first music file keeps its track row offline and
+        // preserves user lyrics and timing adjustment.
         let tracks = reopened.get_tracks().unwrap();
         let first_path = tracks
             .iter()
@@ -4199,12 +4716,44 @@ mod tests {
             .unwrap()
             .path
             .clone();
-        fs::remove_file(first_path).unwrap();
+        fs::remove_file(&first_path).unwrap();
         reopened.scan_with_progress(|_| {}).unwrap();
-        assert!(reopened.get_user_lyrics(ids[0]).unwrap().is_none());
-        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 0);
+        assert_eq!(reopened.get_tracks().unwrap().len(), 1);
+        let offline = reopened.get_offline_tracks().unwrap();
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].id, ids[0]);
+        assert!(offline[0].offline);
+        assert_eq!(
+            reopened.get_user_lyrics(ids[0]).unwrap().unwrap().text,
+            "Plain user line"
+        );
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 321);
         assert!(reopened.get_user_lyrics(ids[1]).unwrap().is_some());
         assert_eq!(reopened.get_lyrics_sync_offset(ids[1]).unwrap(), 120);
+
+        // Restoring the file at the same path restores the same stable track
+        // ID with its user lyrics, offset, metadata, and active availability.
+        write_test_wav(Path::new(&first_path), 800);
+        reopened.scan_with_progress(|_| {}).unwrap();
+        let active = reopened.get_tracks().unwrap();
+        assert_eq!(active.len(), 2);
+        let restored = active.iter().find(|track| track.id == ids[0]).unwrap();
+        assert_eq!(restored.path, first_path);
+        assert!(!restored.offline);
+        assert!(reopened
+            .get_offline_tracks()
+            .unwrap()
+            .iter()
+            .all(|track| track.id != ids[0]));
+        assert_eq!(
+            reopened.get_user_lyrics(ids[0]).unwrap().unwrap().text,
+            "Plain user line"
+        );
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 321);
+        assert_eq!(
+            reopened.get_all_track_lyrics_source_data().unwrap().len(),
+            2
+        );
 
         reopened.delete_user_lyrics(ids[1]).unwrap();
         assert!(reopened.get_user_lyrics(ids[1]).unwrap().is_none());
@@ -4221,6 +4770,7 @@ mod tests {
         assert_eq!(defaults.lyrics_sync_step_ms, 100);
         assert_eq!(defaults.lyrics_font_size, "normal");
         assert_eq!(defaults.track_density, "comfortable");
+        assert_eq!(defaults.ui_scale, DEFAULT_UI_SCALE_PERCENT);
 
         // Boolean false must read back false for both stored spellings.
         library
@@ -4249,6 +4799,14 @@ mod tests {
             .is_err());
         assert!(library.save_app_setting("track_density", "compact").is_ok());
         assert!(library.save_app_setting("track_density", "tiny").is_err());
+        assert!(library.save_app_setting("ui_scale", "120").is_ok());
+        assert_eq!(library.get_app_settings().unwrap().ui_scale, 120);
+        for invalid_scale in ["80", "130", "101", "banana"] {
+            assert!(
+                library.save_app_setting("ui_scale", invalid_scale).is_err(),
+                "ui_scale should reject {invalid_scale}"
+            );
+        }
         assert!(library.save_app_setting("unknown_key", "1").is_err());
         assert!(library
             .save_app_setting("output_device_id", " alsa:hw:1,0 ")
@@ -4270,9 +4828,15 @@ mod tests {
         assert_eq!(saved.lyrics_font_size, "large");
         assert_eq!(saved.track_density, "compact");
         assert_eq!(saved.output_device_id.as_deref(), Some("alsa:hw:1,0"));
+        assert_eq!(saved.ui_scale, 120);
 
         reopened.save_app_setting("output_device_id", "").unwrap();
         assert_eq!(reopened.get_app_settings().unwrap().output_device_id, None);
+        reopened.save_app_setting("ui_scale", "100").unwrap();
+        assert_eq!(
+            reopened.get_app_settings().unwrap().ui_scale,
+            DEFAULT_UI_SCALE_PERCENT
+        );
     }
 
     #[test]
@@ -4451,6 +5015,7 @@ mod tests {
         library
             .save_app_setting("track_density", "compact")
             .unwrap();
+        library.save_app_setting("ui_scale", "115").unwrap();
         let saved_settings = library.get_app_settings().unwrap();
 
         let artwork_dir = library.artwork_dir().to_path_buf();
@@ -4669,5 +5234,508 @@ mod tests {
             .is_err());
         assert_eq!(library.get_tracks().unwrap().len(), 2);
         assert_eq!(library.get_folders().unwrap()[0].track_count, 2);
+    }
+
+    #[test]
+    fn folder_removal_readdition_preserves_playlist_lyrics_queue_and_stable_ids() {
+        let (dir, library, ids) = library_with_test_tracks("folder-recovery", 2);
+        let folder_id = library.get_folders().unwrap()[0].id;
+        let folder_path = library.get_folders().unwrap()[0].path.clone();
+        let original_tracks = library.get_tracks().unwrap();
+        let file_paths: Vec<String> = original_tracks
+            .iter()
+            .map(|track| track.path.clone())
+            .collect();
+        let file_bytes: Vec<Vec<u8>> = file_paths
+            .iter()
+            .map(|path| fs::read(path).unwrap())
+            .collect();
+
+        let playlist = library.create_playlist("Road Trip").unwrap();
+        library.add_track_to_playlist(playlist.id, ids[0]).unwrap();
+        library.add_track_to_playlist(playlist.id, ids[1]).unwrap();
+        library
+            .save_user_lyrics(ids[0], "[00:01.00]First lyric", true, Some("first.lrc"))
+            .unwrap();
+        library
+            .save_user_lyrics(ids[1], "Second plain lyric", false, Some("second.txt"))
+            .unwrap();
+        library.save_lyrics_sync_offset(ids[0], 240).unwrap();
+        library.save_lyrics_sync_offset(ids[1], -120).unwrap();
+
+        let saved_queue = QueueState {
+            entries: vec![
+                QueueEntry {
+                    entry_id: "q1".to_string(),
+                    track_id: ids[0],
+                },
+                QueueEntry {
+                    entry_id: "q2".to_string(),
+                    track_id: ids[1],
+                },
+                QueueEntry {
+                    entry_id: "q3".to_string(),
+                    track_id: ids[0],
+                },
+            ],
+            current_entry_id: Some("q2".to_string()),
+            shuffle: true,
+            repeat_mode: "all".to_string(),
+            play_order: vec!["q2".to_string(), "q3".to_string(), "q1".to_string()],
+            revision: 1,
+        };
+        library.save_queue_state(&saved_queue).unwrap();
+        let saved_session = PlaybackSession {
+            track_id: Some(ids[1]),
+            entry_id: Some("q2".to_string()),
+            position_ms: 4321,
+            revision: 1,
+        };
+        library.save_playback_session(&saved_session).unwrap();
+        library.save_volume(55).unwrap();
+        library
+            .save_app_setting("output_device_id", "alsa:recovery-test")
+            .unwrap();
+        library
+            .save_app_setting("track_density", "compact")
+            .unwrap();
+        library.save_app_setting("ui_scale", "110").unwrap();
+        let saved_settings = library.get_app_settings().unwrap();
+
+        library.remove_folder(folder_id).unwrap();
+        assert!(library.get_folders().unwrap().is_empty());
+        assert!(library.get_tracks().unwrap().is_empty());
+        let offline = library.get_offline_tracks().unwrap();
+        assert_eq!(offline.len(), 2);
+        let mut offline_ids: Vec<i64> = offline.iter().map(|track| track.id).collect();
+        offline_ids.sort_unstable();
+        assert_eq!(offline_ids, ids);
+        assert!(offline.iter().all(|track| track.offline));
+        for (index, path) in file_paths.iter().enumerate() {
+            assert!(Path::new(path).is_file());
+            assert_eq!(fs::read(path).unwrap(), file_bytes[index]);
+        }
+        assert_eq!(
+            library.get_playlist_track_ids(playlist.id).unwrap(),
+            vec![ids[0], ids[1]]
+        );
+        assert_eq!(library.get_playlists().unwrap()[0].track_count, 2);
+        assert_eq!(
+            library.get_user_lyrics(ids[0]).unwrap().unwrap().text,
+            "[00:01.00]First lyric"
+        );
+        assert_eq!(
+            library.get_user_lyrics(ids[1]).unwrap().unwrap().text,
+            "Second plain lyric"
+        );
+        assert_eq!(library.get_lyrics_sync_offset(ids[0]).unwrap(), 240);
+        assert_eq!(library.get_lyrics_sync_offset(ids[1]).unwrap(), -120);
+        assert!(library
+            .get_track_lyrics_source_data(ids[0])
+            .unwrap()
+            .is_some());
+        assert!(library
+            .get_all_track_lyrics_source_data()
+            .unwrap()
+            .is_empty());
+        assert_eq!(library.get_queue_state().unwrap(), saved_queue);
+        assert_eq!(library.get_playback_session().unwrap(), saved_session);
+        assert_eq!(library.get_saved_volume().unwrap(), Some(55));
+        assert_eq!(library.get_app_settings().unwrap(), saved_settings);
+        let status = library.library_file_status().unwrap();
+        assert_eq!((status.total, status.available, status.missing), (0, 0, 0));
+
+        // Persistence across restart and backup/restore keeps offline records.
+        let db_path = dir.path().join(DATABASE_FILE_NAME);
+        let backup_path = dir.path().join("offline-recovery.mmpbackup");
+        crate::backup::create_backup(&library, &backup_path, "test").unwrap();
+        drop(library);
+        let reopened = Library::open(db_path.clone()).unwrap();
+        assert_eq!(reopened.get_offline_tracks().unwrap().len(), 2);
+        assert_eq!(
+            reopened.get_playlist_track_ids(playlist.id).unwrap(),
+            vec![ids[0], ids[1]]
+        );
+        assert_eq!(
+            reopened.get_user_lyrics(ids[0]).unwrap().unwrap().text,
+            "[00:01.00]First lyric"
+        );
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 240);
+        assert_eq!(reopened.get_queue_state().unwrap(), saved_queue);
+        assert_eq!(reopened.get_playback_session().unwrap(), saved_session);
+        assert_eq!(reopened.get_app_settings().unwrap(), saved_settings);
+
+        crate::backup::restore_backup(&reopened, &backup_path, "test").unwrap();
+        assert_eq!(reopened.get_offline_tracks().unwrap().len(), 2);
+        assert_eq!(
+            reopened.get_playlist_track_ids(playlist.id).unwrap(),
+            vec![ids[0], ids[1]]
+        );
+        assert_eq!(
+            reopened.get_user_lyrics(ids[1]).unwrap().unwrap().text,
+            "Second plain lyric"
+        );
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[1]).unwrap(), -120);
+        assert_eq!(reopened.get_queue_state().unwrap(), saved_queue);
+
+        // Re-adding and rescanning the same folder restores the same IDs,
+        // playlist order, lyrics, offsets, queue, session, and settings without
+        // duplicating tracks or playlist entries.
+        reopened.add_folder(&folder_path).unwrap();
+        reopened.scan_with_progress(|_| {}).unwrap();
+        let active = reopened.get_tracks().unwrap();
+        assert_eq!(active.len(), 2);
+        let mut active_ids: Vec<i64> = active.iter().map(|track| track.id).collect();
+        active_ids.sort_unstable();
+        assert_eq!(active_ids, ids);
+        assert!(active.iter().all(|track| !track.offline));
+        assert!(reopened.get_offline_tracks().unwrap().is_empty());
+        assert_eq!(
+            reopened.get_playlist_track_ids(playlist.id).unwrap(),
+            vec![ids[0], ids[1]]
+        );
+        assert_eq!(reopened.get_playlists().unwrap()[0].track_count, 2);
+        assert_eq!(
+            reopened.get_user_lyrics(ids[0]).unwrap().unwrap().text,
+            "[00:01.00]First lyric"
+        );
+        assert_eq!(
+            reopened.get_user_lyrics(ids[1]).unwrap().unwrap().text,
+            "Second plain lyric"
+        );
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[0]).unwrap(), 240);
+        assert_eq!(reopened.get_lyrics_sync_offset(ids[1]).unwrap(), -120);
+        assert_eq!(reopened.get_queue_state().unwrap(), saved_queue);
+        assert_eq!(reopened.get_playback_session().unwrap(), saved_session);
+        assert_eq!(reopened.get_saved_volume().unwrap(), Some(55));
+        assert_eq!(reopened.get_app_settings().unwrap(), saved_settings);
+        assert_eq!(
+            reopened.get_all_track_lyrics_source_data().unwrap().len(),
+            2
+        );
+        let status = reopened.library_file_status().unwrap();
+        assert_eq!((status.total, status.available, status.missing), (2, 2, 0));
+        for (index, path) in file_paths.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), file_bytes[index]);
+        }
+
+        let conn = Connection::open(&db_path).unwrap();
+        let track_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
+            .unwrap();
+        let playlist_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM playlist_tracks", [], |row| row.get(0))
+            .unwrap();
+        let folder_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM folder_tracks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(track_rows, 2);
+        assert_eq!(playlist_rows, 2);
+        assert_eq!(folder_rows, 2);
+    }
+
+    fn empty_scan_report() -> ScanReport {
+        ScanReport {
+            folders_scanned: 0,
+            files_seen: 0,
+            tracks_indexed: 0,
+            skipped_count: 0,
+            total_audio_files: 0,
+            supported_audio_files: 0,
+            new_tracks: 0,
+            existing_tracks: 0,
+            unsupported_audio_files: 0,
+            other_excluded_files: 0,
+            access_errors: 0,
+            decoding_errors: 0,
+            metadata_fallback_tracks: 0,
+            database_errors: 0,
+            metadata_issues: Vec::new(),
+            active_tracks: 0,
+            offline_tracks: 0,
+            skipped_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scan_report_diagnoses_unsupported_audio_and_supported_file_coverage() {
+        let dir = TestDir::new("scan-diagnostics");
+        let music = dir.path().join("music");
+        fs::create_dir_all(music.join("nested")).unwrap();
+        write_test_wav(&music.join("alpha.wav"), 800);
+        write_test_wav(&music.join("nested").join("beta.WAV"), 1600);
+        fs::write(music.join("song.mp3"), b"not an mp3 decoder in scope").unwrap();
+        fs::write(music.join("track.m4a"), b"not an m4a decoder in scope").unwrap();
+        fs::write(music.join("readme.txt"), b"notes").unwrap();
+        fs::write(music.join("broken.flac"), b"not a flac file").unwrap();
+
+        let library = open_library(&dir);
+        library.add_folder(music.to_str().unwrap()).unwrap();
+        let report = library.scan_with_progress(|_| {}).unwrap();
+
+        assert_eq!(report.folders_scanned, 1);
+        assert_eq!(report.files_seen, 6);
+        assert_eq!(report.total_audio_files, 5);
+        assert_eq!(report.supported_audio_files, 3);
+        assert_eq!(report.tracks_indexed, 2);
+        assert_eq!(report.new_tracks, 2);
+        assert_eq!(report.existing_tracks, 0);
+        assert_eq!(report.active_tracks, 2);
+        assert_eq!(report.offline_tracks, 0);
+        assert_eq!(report.unsupported_audio_files, 2);
+        assert_eq!(report.other_excluded_files, 1);
+        assert_eq!(report.decoding_errors, 1);
+        assert_eq!(report.access_errors, 0);
+        assert_eq!(report.database_errors, 0);
+        assert_eq!(report.metadata_fallback_tracks, 0);
+        assert_eq!(report.skipped_count, 4);
+        assert_eq!(report.skipped_files.len(), 4);
+        assert_eq!(
+            report
+                .skipped_files
+                .iter()
+                .filter(|issue| issue.category == SCAN_CATEGORY_UNSUPPORTED_AUDIO)
+                .count(),
+            2
+        );
+        assert_eq!(
+            report
+                .skipped_files
+                .iter()
+                .filter(|issue| issue.category == SCAN_CATEGORY_DECODING)
+                .count(),
+            1
+        );
+        assert_eq!(
+            report
+                .skipped_files
+                .iter()
+                .filter(|issue| issue.category == SCAN_CATEGORY_OTHER_FILE)
+                .count(),
+            1
+        );
+        for issue in &report.skipped_files {
+            assert!(!issue.relative_path.starts_with('/'));
+            assert!(
+                issue.relative_path.contains("broken.flac")
+                    || issue.relative_path.contains("song.mp3")
+                    || issue.relative_path.contains("track.m4a")
+                    || issue.relative_path.contains("readme.txt")
+            );
+        }
+        assert!(report.skipped_files.iter().any(|issue| {
+            issue.relative_path.ends_with("track.m4a")
+                && issue.reason.contains("supported formats are FLAC and WAV")
+        }));
+        assert!(report.metadata_issues.is_empty());
+
+        // A repeat scan reports already-existing tracks instead of new ones.
+        let second = library.scan_with_progress(|_| {}).unwrap();
+        assert_eq!(second.tracks_indexed, 2);
+        assert_eq!(second.new_tracks, 0);
+        assert_eq!(second.existing_tracks, 2);
+        assert_eq!(second.active_tracks, 2);
+        assert_eq!(second.unsupported_audio_files, 2);
+        assert_eq!(second.other_excluded_files, 1);
+        assert_eq!(second.decoding_errors, 1);
+        assert_eq!(library.get_tracks().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn metadata_parse_failure_is_imported_with_fallback_and_reported() {
+        let dir = TestDir::new("metadata-fallback");
+        let music = dir.path().join("music");
+        fs::create_dir_all(&music).unwrap();
+        let file = music.join("fallback.wav");
+        write_test_wav(&file, 800);
+        let library = open_library(&dir);
+        let folder = library.add_folder(music.to_str().unwrap()).unwrap();
+        let canonical = fs::canonicalize(&file).unwrap();
+        let scanned = ScannedTrack {
+            path: path_to_string(&canonical).unwrap(),
+            file_name: "fallback.wav".to_string(),
+            format: "wav",
+            duration_ms: Some(100),
+            size_bytes: fs::metadata(&file).unwrap().len(),
+            file_modified_ms: None,
+            title: None,
+            artist: None,
+            album: None,
+            album_artist: None,
+            genre: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            date: None,
+            composer: None,
+            comment: None,
+            sample_rate: Some(8000),
+            channels: Some(2),
+            bit_depth: Some(16),
+            codec: Some("PCM".to_string()),
+            artwork_file: None,
+            metadata_status: "error".to_string(),
+            metadata_error: Some("metadata parsing failed: synthetic bad tag".to_string()),
+            was_existing: false,
+        };
+        let mut report = empty_scan_report();
+        let linked = library
+            .replace_folder_tracks(folder.id, &folder.path, &[scanned], &mut report)
+            .unwrap();
+        assert_eq!(linked, 1);
+        assert_eq!(report.new_tracks, 1);
+        assert_eq!(report.metadata_fallback_tracks, 1);
+        assert_eq!(report.metadata_issues.len(), 1);
+        assert_eq!(
+            report.metadata_issues[0].category,
+            SCAN_CATEGORY_METADATA_FALLBACK
+        );
+        assert_eq!(report.metadata_issues[0].relative_path, "fallback.wav");
+        assert!(report.metadata_issues[0]
+            .reason
+            .contains("metadata parsing failed"));
+
+        let tracks = library.get_tracks().unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].metadata_status.as_deref(), Some("error"));
+        assert_eq!(tracks[0].title, None);
+        assert_eq!(tracks[0].offline, false);
+    }
+
+    #[test]
+    fn database_failure_diagnostics_are_recorded_per_file() {
+        let conn = Connection::open_in_memory().unwrap();
+        let err = conn
+            .execute("INSERT INTO missing_table (id) VALUES (1)", [])
+            .unwrap_err();
+        let track = ScannedTrack {
+            path: "/tmp/music/failing.wav".to_string(),
+            file_name: "failing.wav".to_string(),
+            format: "wav",
+            duration_ms: None,
+            size_bytes: 0,
+            file_modified_ms: None,
+            title: None,
+            artist: None,
+            album: None,
+            album_artist: None,
+            genre: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            date: None,
+            composer: None,
+            comment: None,
+            sample_rate: None,
+            channels: None,
+            bit_depth: None,
+            codec: None,
+            artwork_file: None,
+            metadata_status: "ok".to_string(),
+            metadata_error: None,
+            was_existing: false,
+        };
+        let mut report = empty_scan_report();
+        progress_database_failure(&mut report, "/tmp/music", &track, err);
+        assert_eq!(report.database_errors, 1);
+        assert_eq!(report.skipped_count, 1);
+        assert_eq!(report.skipped_files.len(), 1);
+        assert_eq!(report.skipped_files[0].category, SCAN_CATEGORY_DATABASE);
+        assert_eq!(report.skipped_files[0].relative_path, "failing.wav");
+        assert!(report.skipped_files[0]
+            .reason
+            .contains("database insert/update failed"));
+    }
+
+    #[test]
+    fn bulk_playlist_addition_appends_without_duplicates_and_preserves_order() {
+        let (dir, library, ids) = library_with_test_tracks("bulk-playlists", 3);
+        let road_trip = library.create_playlist("Road Trip").unwrap();
+        let favorites = library.create_playlist("Favorites").unwrap();
+        library.add_track_to_playlist(road_trip.id, ids[0]).unwrap();
+
+        let result = library
+            .add_tracks_to_playlists(
+                &[road_trip.id, favorites.id, road_trip.id],
+                &[ids[0], ids[1], ids[2], ids[1]],
+            )
+            .unwrap();
+        assert_eq!(result.selected_tracks, 3);
+        assert_eq!(result.added_entries, 5);
+        assert_eq!(result.skipped_existing, 1);
+        assert_eq!(result.playlists.len(), 2);
+        let road_result = result
+            .playlists
+            .iter()
+            .find(|item| item.playlist_id == road_trip.id)
+            .unwrap();
+        assert_eq!(road_result.added, 2);
+        assert_eq!(road_result.skipped_existing, 1);
+        assert_eq!(road_result.track_count, 3);
+        let favorites_result = result
+            .playlists
+            .iter()
+            .find(|item| item.playlist_id == favorites.id)
+            .unwrap();
+        assert_eq!(favorites_result.added, 3);
+        assert_eq!(favorites_result.skipped_existing, 0);
+        assert_eq!(
+            library.get_playlist_track_ids(road_trip.id).unwrap(),
+            vec![ids[0], ids[1], ids[2]]
+        );
+        assert_eq!(
+            library.get_playlist_track_ids(favorites.id).unwrap(),
+            vec![ids[0], ids[1], ids[2]]
+        );
+
+        // Repeating the operation skips every existing membership.
+        let repeated = library
+            .add_tracks_to_playlists(&[road_trip.id, favorites.id], &ids)
+            .unwrap();
+        assert_eq!(repeated.added_entries, 0);
+        assert_eq!(repeated.skipped_existing, 6);
+        assert_eq!(
+            library.get_playlist_track_ids(road_trip.id).unwrap(),
+            vec![ids[0], ids[1], ids[2]]
+        );
+        assert_eq!(
+            library.get_playlist_track_ids(favorites.id).unwrap(),
+            vec![ids[0], ids[1], ids[2]]
+        );
+
+        // Invalid tracks/playlists fail atomically without partial writes.
+        let empty_playlist = library.create_playlist("Atomic Check").unwrap();
+        assert!(library
+            .add_tracks_to_playlists(&[empty_playlist.id], &[ids[0], 999_999])
+            .is_err());
+        assert!(library
+            .get_playlist_track_ids(empty_playlist.id)
+            .unwrap()
+            .is_empty());
+        assert!(library
+            .add_tracks_to_playlists(&[999_999], &[ids[0]])
+            .is_err());
+        assert!(library.add_tracks_to_playlists(&[], &[ids[0]]).is_err());
+        assert!(library
+            .add_tracks_to_playlists(&[empty_playlist.id], &[])
+            .is_err());
+
+        // Single-track bulk addition works identically and persists.
+        let single = library
+            .add_tracks_to_playlists(&[empty_playlist.id], &[ids[0]])
+            .unwrap();
+        assert_eq!(single.added_entries, 1);
+        assert_eq!(single.skipped_existing, 0);
+        let db_path = dir.path().join(DATABASE_FILE_NAME);
+        drop(library);
+        let reopened = Library::open(db_path).unwrap();
+        assert_eq!(
+            reopened.get_playlist_track_ids(empty_playlist.id).unwrap(),
+            vec![ids[0]]
+        );
+        assert_eq!(
+            reopened.get_playlist_track_ids(road_trip.id).unwrap(),
+            vec![ids[0], ids[1], ids[2]]
+        );
     }
 }

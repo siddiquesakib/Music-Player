@@ -75,6 +75,7 @@ pub fn run() {
             commands::scan_music_library,
             commands::get_library_file_status,
             commands::get_library_tracks,
+            commands::get_offline_tracks,
             commands::remove_music_folder,
             commands::get_playlists,
             commands::create_playlist,
@@ -82,6 +83,7 @@ pub fn run() {
             commands::delete_playlist,
             commands::get_playlist_track_ids,
             commands::add_track_to_playlist,
+            commands::add_tracks_to_playlists,
             commands::remove_track_from_playlist,
             commands::get_queue_state,
             commands::save_queue_state,
@@ -103,6 +105,7 @@ pub fn run() {
             commands::create_app_backup,
             commands::pick_app_backup,
             commands::restore_app_backup,
+            commands::apply_ui_scale,
             commands::quit_application,
         ])
         .build(tauri::generate_context!())

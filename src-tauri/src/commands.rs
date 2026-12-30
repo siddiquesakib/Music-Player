@@ -17,7 +17,7 @@ use crate::audio::{
 use crate::backup::{self, BackupInfo, BackupReport, RestoreReport};
 use crate::library::{
     AppSettings, Library, LibraryFileStatus, LibraryTrack, MusicFolder, PlaybackSession, Playlist,
-    QueueState, ScanReport, UserLyricsRecord,
+    PlaylistBulkAddResult, QueueState, ScanReport, UserLyricsRecord,
 };
 use crate::lyrics::{self, LyricsDiagnostics, LyricsDocument, PickedLyricsFile};
 use crate::lyrics_cache::{LyricsCache, LyricsCoverageReport};
@@ -251,19 +251,18 @@ pub async fn get_library_tracks(library: State<'_, Library>) -> Result<Vec<Libra
 }
 
 #[tauri::command]
+pub async fn get_offline_tracks(library: State<'_, Library>) -> Result<Vec<LibraryTrack>, String> {
+    let library = library.inner().clone();
+    run_library_command(library, |library| library.get_offline_tracks()).await
+}
+
+#[tauri::command]
 pub async fn remove_music_folder(
     library: State<'_, Library>,
-    cache: State<'_, LyricsCache>,
     folder_id: i64,
 ) -> Result<(), String> {
     let library = library.inner().clone();
-    let cache = cache.inner().clone();
-    run_library_command(library, move |library| {
-        let result = library.remove_folder(folder_id);
-        cache.clear();
-        result
-    })
-    .await
+    run_library_command(library, move |library| library.remove_folder(folder_id)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +324,19 @@ pub async fn add_track_to_playlist(
     let library = library.inner().clone();
     run_library_command(library, move |library| {
         library.add_track_to_playlist(playlist_id, track_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn add_tracks_to_playlists(
+    library: State<'_, Library>,
+    playlist_ids: Vec<i64>,
+    track_ids: Vec<i64>,
+) -> Result<PlaylistBulkAddResult, String> {
+    let library = library.inner().clone();
+    run_library_command(library, move |library| {
+        library.add_tracks_to_playlists(&playlist_ids, &track_ids)
     })
     .await
 }
@@ -676,6 +688,19 @@ pub async fn restore_app_backup(
     })
     .await
     .map_err(|err| format!("restore task failed: {err}"))?
+}
+
+#[tauri::command]
+pub fn apply_ui_scale(app: AppHandle, scale: f64) -> Result<(), String> {
+    if !scale.is_finite() || !(0.75..=1.5).contains(&scale) {
+        return Err("interface scale is outside the supported range".to_string());
+    }
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window is unavailable".to_string())?;
+    window
+        .set_zoom(scale)
+        .map_err(|err| format!("cannot apply interface scale: {err}"))
 }
 
 #[tauri::command]
