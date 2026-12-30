@@ -48,7 +48,8 @@ test("release baseline versions and identifiers stay consistent", () => {
   assert.equal(config.build.frontendDist, "../dist");
   assert.equal(config.build.devUrl, "http://localhost:1420");
   assert.equal(config.bundle.active, true);
-  assert.deepEqual(config.bundle.targets, ["deb"]);
+  assert.ok(config.bundle.targets.includes("deb"));
+  assert.ok(config.bundle.targets.includes("appimage"));
   assert.equal(config.bundle.category, "Music");
   assert.ok(config.bundle.linux.deb.depends.includes("libasound2"));
   assert.ok(existsSync(join(root, "package-lock.json")));
@@ -356,7 +357,8 @@ test("README documents release, installation, data safety, and limitations", () 
     "Backup and restore",
     "No online lyrics",
     "not claimed to be bit-perfect",
-    "AppImage is not validated",
+    "AppImage",
+    "NO_STRIP=true",
     "Windows and macOS",
     "Troubleshooting",
     "Manual acceptance testing",

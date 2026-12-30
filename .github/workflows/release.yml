@@ -1,0 +1,85 @@
+name: Linux release packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential curl wget file patchelf \
+            libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev \
+            libxdo-dev libasound2-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Linux .deb package
+        run: npm run tauri build -- --bundles deb
+
+      - name: Build Linux .AppImage package
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri build -- --bundles appimage
+
+      - name: Verify generated packages
+        run: |
+          set -euo pipefail
+          DEB=$(find src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | head -n 1)
+          APPIMAGE=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n 1)
+          test -n "$DEB"
+          test -n "$APPIMAGE"
+          test -s "$DEB"
+          test -s "$APPIMAGE"
+          dpkg-deb --info "$DEB"
+          dpkg-deb --contents "$DEB" | head -n 40
+          file "$APPIMAGE"
+          chmod +x "$APPIMAGE"
+          sha256sum "$DEB" "$APPIMAGE" | tee SHA256SUMS-linux.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-packages
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            SHA256SUMS-linux.txt
+
+      - name: Attach packages to the published GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            SHA256SUMS-linux.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
