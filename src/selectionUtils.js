@@ -56,6 +56,14 @@ export function nextFocusedTrackId(tracks, focusedId, direction) {
   return tracks[nextIndex]?.id ?? null;
 }
 
+export function playlistTracksForContextAction(track, selectedTracks = []) {
+  const selected = Array.isArray(selectedTracks)
+    ? selectedTracks.filter(Boolean)
+    : [];
+  if (selected.length > 0) return selected;
+  return track ? [track] : [];
+}
+
 export function removeIdsFromSelection(selectedIds, trackIds) {
   const remove = new Set(trackIds);
   const next = selectedIds.filter((id) => !remove.has(id));

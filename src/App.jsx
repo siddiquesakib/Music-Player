@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import Sidebar from "./components/Sidebar";
 import TopBar from "./components/TopBar";
@@ -48,12 +55,24 @@ import {
 import { normalizePlayerViewMode } from "./playbackUiUtils";
 import {
   nextFocusedTrackId,
+  playlistTracksForContextAction,
   pruneSelectedIds,
   removeIdsFromSelection,
   selectAllTrackIds,
   toggleAllTrackSelection,
   toggleSelectedId,
 } from "./selectionUtils";
+import {
+  INITIAL_NAVIGATION_ENTRY,
+  canGoBack as canNavigateBack,
+  canGoForward as canNavigateForward,
+  createNavigationState,
+  currentNavigationEntry,
+  navigationDestinationsEqual,
+  navigationReducer,
+  normalizeNavigationEntry,
+  previousNavigationEntry,
+} from "./navigationUtils";
 import { usePlaybackController } from "./hooks/usePlaybackController";
 import { useMusicLibrary } from "./hooks/useMusicLibrary";
 import { usePlaylists } from "./hooks/usePlaylists";
@@ -95,12 +114,22 @@ function errorMessage(err) {
 }
 
 function App() {
-  const [activeView, setActiveView] = useState("songs");
-  const [selectedAlbumId, setSelectedAlbumId] = useState(null);
-  const [selectedArtistKey, setSelectedArtistKey] = useState(null);
-  const [selectedPlaylistId, setSelectedPlaylistId] = useState(null);
-  const [albumBackTarget, setAlbumBackTarget] = useState(null);
-  const [artistBackTarget, setArtistBackTarget] = useState(null);
+  const [navigationState, dispatchNavigation] = useReducer(
+    navigationReducer,
+    INITIAL_NAVIGATION_ENTRY,
+    createNavigationState,
+  );
+  const navigationEntry = currentNavigationEntry(navigationState);
+  const {
+    activeView,
+    selectedAlbumId,
+    selectedArtistKey,
+    selectedPlaylistId,
+    albumBackTarget,
+    artistBackTarget,
+  } = navigationEntry;
+  const historyCanGoBack = canNavigateBack(navigationState);
+  const historyCanGoForward = canNavigateForward(navigationState);
   const [searchQuery, setSearchQuery] = useState("");
   const [filters, setFilters] = useState(EMPTY_FILTERS);
   const [sort, setSort] = useState(DEFAULT_SORT);
@@ -701,25 +730,55 @@ function App() {
     sortedTracks,
   ]);
 
-  const handleSelectNav = useCallback((view) => {
-    setActiveView(view);
-    setSelectedAlbumId(null);
-    setSelectedArtistKey(null);
-    setSelectedPlaylistId(null);
-    setAlbumBackTarget(null);
-    setArtistBackTarget(null);
+  const navigateTo = useCallback((entry) => {
+    dispatchNavigation({ type: "navigate", entry });
     setSelectedTrackId(null);
   }, []);
 
-  const handleSelectPlaylist = useCallback((playlistId) => {
-    setActiveView("playlists");
-    setSelectedPlaylistId(playlistId);
-    setSelectedAlbumId(null);
-    setSelectedArtistKey(null);
-    setAlbumBackTarget(null);
-    setArtistBackTarget(null);
+  const replaceNavigation = useCallback((entry) => {
+    dispatchNavigation({ type: "replace", entry });
     setSelectedTrackId(null);
   }, []);
+
+  const goBackTo = useCallback(
+    (entry) => {
+      const target = normalizeNavigationEntry(entry);
+      const previous = previousNavigationEntry(navigationState);
+      if (previous && navigationDestinationsEqual(previous, target)) {
+        dispatchNavigation({ type: "back" });
+      } else {
+        dispatchNavigation({ type: "navigate", entry: target });
+      }
+      setSelectedTrackId(null);
+    },
+    [navigationState],
+  );
+
+  const handleHistoryBack = useCallback(() => {
+    if (!historyCanGoBack) return;
+    dispatchNavigation({ type: "back" });
+    setSelectedTrackId(null);
+  }, [historyCanGoBack]);
+
+  const handleHistoryForward = useCallback(() => {
+    if (!historyCanGoForward) return;
+    dispatchNavigation({ type: "forward" });
+    setSelectedTrackId(null);
+  }, [historyCanGoForward]);
+
+  const handleSelectNav = useCallback(
+    (view) => {
+      navigateTo({ activeView: view });
+    },
+    [navigateTo],
+  );
+
+  const handleSelectPlaylist = useCallback(
+    (playlistId) => {
+      navigateTo({ activeView: "playlists", selectedPlaylistId: playlistId });
+    },
+    [navigateTo],
+  );
 
   const handleFocusTrack = useCallback((track) => {
     if (track?.id == null) return;
@@ -1163,25 +1222,26 @@ function App() {
     setFilters(EMPTY_FILTERS);
   }, []);
 
-  const setAlbumDetail = useCallback((albumId, backTarget = { view: "albums" }) => {
-    setActiveView("albums");
-    setSelectedAlbumId(albumId);
-    setSelectedArtistKey(null);
-    setSelectedPlaylistId(null);
-    setAlbumBackTarget(backTarget);
-    setSelectedTrackId(null);
-  }, []);
+  const setAlbumDetail = useCallback(
+    (albumId, backTarget = { view: "albums" }) => {
+      navigateTo({
+        activeView: "albums",
+        selectedAlbumId: albumId,
+        albumBackTarget: backTarget,
+      });
+    },
+    [navigateTo],
+  );
 
   const setArtistDetail = useCallback(
     (artistKey, backTarget = { view: "artists" }) => {
-      setActiveView("artists");
-      setSelectedArtistKey(artistKey);
-      setSelectedAlbumId(null);
-      setSelectedPlaylistId(null);
-      setArtistBackTarget(backTarget);
-      setSelectedTrackId(null);
+      navigateTo({
+        activeView: "artists",
+        selectedArtistKey: artistKey,
+        artistBackTarget: backTarget,
+      });
     },
-    [],
+    [navigateTo],
   );
 
   const handleOpenAlbum = useCallback(
@@ -1210,12 +1270,7 @@ function App() {
 
   const handleBackFromAlbum = useCallback(() => {
     if (albumBackTarget?.view === "songs") {
-      setActiveView("songs");
-      setSelectedAlbumId(null);
-      setSelectedArtistKey(null);
-      setSelectedPlaylistId(null);
-      setAlbumBackTarget(null);
-      setSelectedTrackId(null);
+      goBackTo({ activeView: "songs" });
       return;
     }
     if (
@@ -1223,12 +1278,10 @@ function App() {
       albumBackTarget.playlistId != null &&
       playlists.some((playlist) => playlist.id === albumBackTarget.playlistId)
     ) {
-      setActiveView("playlists");
-      setSelectedPlaylistId(albumBackTarget.playlistId);
-      setSelectedAlbumId(null);
-      setSelectedArtistKey(null);
-      setAlbumBackTarget(null);
-      setSelectedTrackId(null);
+      goBackTo({
+        activeView: "playlists",
+        selectedPlaylistId: albumBackTarget.playlistId,
+      });
       return;
     }
     if (
@@ -1236,26 +1289,18 @@ function App() {
       albumBackTarget.artistKey &&
       allArtistsByKey.has(albumBackTarget.artistKey)
     ) {
-      setActiveView("artists");
-      setSelectedArtistKey(albumBackTarget.artistKey);
-      setSelectedAlbumId(null);
-      setAlbumBackTarget(null);
-      setSelectedTrackId(null);
-    } else {
-      setSelectedAlbumId(null);
-      setAlbumBackTarget(null);
-      setSelectedTrackId(null);
+      goBackTo({
+        activeView: "artists",
+        selectedArtistKey: albumBackTarget.artistKey,
+      });
+      return;
     }
-  }, [albumBackTarget, allArtistsByKey, playlists]);
+    goBackTo({ activeView: "albums" });
+  }, [albumBackTarget, allArtistsByKey, goBackTo, playlists]);
 
   const handleBackFromArtist = useCallback(() => {
     if (artistBackTarget?.view === "songs") {
-      setActiveView("songs");
-      setSelectedArtistKey(null);
-      setSelectedAlbumId(null);
-      setSelectedPlaylistId(null);
-      setArtistBackTarget(null);
-      setSelectedTrackId(null);
+      goBackTo({ activeView: "songs" });
       return;
     }
     if (
@@ -1263,12 +1308,10 @@ function App() {
       artistBackTarget.playlistId != null &&
       playlists.some((playlist) => playlist.id === artistBackTarget.playlistId)
     ) {
-      setActiveView("playlists");
-      setSelectedPlaylistId(artistBackTarget.playlistId);
-      setSelectedArtistKey(null);
-      setSelectedAlbumId(null);
-      setArtistBackTarget(null);
-      setSelectedTrackId(null);
+      goBackTo({
+        activeView: "playlists",
+        selectedPlaylistId: artistBackTarget.playlistId,
+      });
       return;
     }
     if (
@@ -1276,17 +1319,14 @@ function App() {
       artistBackTarget.albumId &&
       allAlbumsById.has(artistBackTarget.albumId)
     ) {
-      setActiveView("albums");
-      setSelectedAlbumId(artistBackTarget.albumId);
-      setSelectedArtistKey(null);
-      setArtistBackTarget(null);
-      setSelectedTrackId(null);
-    } else {
-      setSelectedArtistKey(null);
-      setArtistBackTarget(null);
-      setSelectedTrackId(null);
+      goBackTo({
+        activeView: "albums",
+        selectedAlbumId: artistBackTarget.albumId,
+      });
+      return;
     }
-  }, [artistBackTarget, allAlbumsById, playlists]);
+    goBackTo({ activeView: "artists" });
+  }, [allAlbumsById, artistBackTarget, goBackTo, playlists]);
 
   const albumArtistOpenHandler = useMemo(() => {
     if (!selectedAlbum || !allArtistsByKey.has(selectedAlbum.artistKey)) {
@@ -1366,10 +1406,11 @@ function App() {
         if (track) addToQueue(track);
       },
       onAddToPlaylist: (track) => {
-        if (track) setPlaylistPickerTracks([track]);
+        const tracks = playlistTracksForContextAction(track, selectedTracks);
+        if (tracks.length > 0) setPlaylistPickerTracks(tracks);
       },
     }),
-    [addToQueue, playNext, playNow],
+    [addToQueue, playNext, playNow, selectedTracks],
   );
 
   const handleCreatePlaylistRequest = useCallback(() => {
@@ -1419,8 +1460,7 @@ function App() {
     );
     await deletePlaylist(deletePlaylistId);
     if (selectedPlaylistId === deletePlaylistId) {
-      setSelectedPlaylistId(null);
-      setActiveView("songs");
+      replaceNavigation({ activeView: "songs" });
     }
     showToast(
       `Deleted playlist${target ? ` "${target.name}"` : ""}.`,
@@ -1430,6 +1470,7 @@ function App() {
     deletePlaylist,
     deletePlaylistId,
     playlists,
+    replaceNavigation,
     selectedPlaylistId,
     showToast,
   ]);
@@ -1553,6 +1594,7 @@ function App() {
 
   keyboardRef.current = {
     activeTrack,
+    activeView,
     canNext,
     canPrevious,
     detailsTrackId,
@@ -1602,11 +1644,11 @@ function App() {
             if (ctx.queueOpen) setQueueOpen(false);
             if (ctx.inDetailView) {
               pendingSearchFocusRef.current = true;
-              setSelectedAlbumId(null);
-              setSelectedArtistKey(null);
-              setSelectedPlaylistId(null);
-              setAlbumBackTarget(null);
-              setArtistBackTarget(null);
+              dispatchNavigation({
+                type: "navigate",
+                entry: { activeView: ctx.activeView },
+              });
+              setSelectedTrackId(null);
             } else if (closingOverlay) {
               window.requestAnimationFrame(() => {
                 searchInputRef.current?.focus();
@@ -2103,6 +2145,10 @@ function App() {
         >
           <TopBar
             title={pageTitle}
+            canGoBack={historyCanGoBack}
+            canGoForward={historyCanGoForward}
+            onBack={handleHistoryBack}
+            onForward={handleHistoryForward}
             onOpenDiagnostics={handleOpenDiagnostics}
           />
           <LibraryToolbar
