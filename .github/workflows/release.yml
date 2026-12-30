@@ -59,7 +59,7 @@ jobs:
           test -s "$DEB"
           test -s "$APPIMAGE"
           dpkg-deb --info "$DEB"
-          dpkg-deb --contents "$DEB" | head -n 40
+          dpkg-deb --contents "$DEB" | sed -n '1,40p'
           file "$APPIMAGE"
           chmod +x "$APPIMAGE"
           sha256sum "$DEB" "$APPIMAGE" | tee SHA256SUMS-linux.txt
