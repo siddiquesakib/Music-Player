@@ -49,6 +49,15 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: npm run tauri build -- --bundles appimage
 
+      - name: Prepare AppImage runtime libraries
+        run: |
+          set -euo pipefail
+          APPDIR=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type d -name '*.AppDir' | head -n 1)
+          APPIMAGE=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name '*.AppImage' | head -n 1)
+          test -n "$APPDIR"
+          test -s "$APPIMAGE"
+          scripts/prepare-appimage.sh "$APPDIR" "$APPIMAGE"
+
       - name: Verify generated packages
         run: |
           set -euo pipefail
@@ -62,24 +71,29 @@ jobs:
           dpkg-deb --contents "$DEB" | sed -n '1,40p'
           file "$APPIMAGE"
           chmod +x "$APPIMAGE"
-          sha256sum "$DEB" "$APPIMAGE" | tee SHA256SUMS-linux.txt
+          rm -rf release-artifacts
+          mkdir -p release-artifacts
+          cp "$DEB" "$APPIMAGE" release-artifacts/
+          (
+            cd release-artifacts
+            sha256sum "$(basename "$DEB")" "$(basename "$APPIMAGE")" > SHA256SUMS-linux.txt
+            sha256sum -c SHA256SUMS-linux.txt
+            cat SHA256SUMS-linux.txt
+          )
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-release-packages
-          path: |
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/appimage/*.AppImage
-            SHA256SUMS-linux.txt
+          path: release-artifacts/
 
       - name: Attach packages to the published GitHub Release
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/appimage/*.AppImage
-            SHA256SUMS-linux.txt
+            release-artifacts/*.deb
+            release-artifacts/*.AppImage
+            release-artifacts/SHA256SUMS-linux.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
