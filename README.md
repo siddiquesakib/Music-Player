@@ -1,4 +1,4 @@
-# My Music Player
+# Music Player
 
 A local-first desktop music player for FLAC and WAV libraries, built with React + Vite and Tauri 2 (Rust, Symphonia, CPAL, SQLite). It is designed for offline use: metadata, artwork, library data, playlists, settings, and lyrics stay on the local machine.
 
@@ -59,15 +59,15 @@ npm run tauri build
 The configured bundle targets are `deb` and `appimage`. On a clean checkout packages are written to:
 
 ```text
-src-tauri/target/release/bundle/deb/My Music Player_0.1.0_amd64.deb
-src-tauri/target/release/bundle/appimage/My Music Player_0.1.0_amd64.AppImage
+src-tauri/target/release/bundle/deb/Music Player_0.1.1_amd64.deb
+src-tauri/target/release/bundle/appimage/Music Player_0.1.1_amd64.AppImage
 ```
 
 On the current development machine the validated artifacts are:
 
 ```text
-src-tauri/target/release/bundle/deb/My Music Player_0.1.0_amd64.deb
-src-tauri/target/release/bundle/appimage/My Music Player_0.1.0_amd64.AppImage
+src-tauri/target/release/bundle/deb/Music Player_0.1.1_amd64.deb
+src-tauri/target/release/bundle/appimage/Music Player_0.1.1_amd64.AppImage
 ```
 
 The `.deb` release build uses the stripped Cargo release profile. The AppImage was built and launch-smoke-tested on the current Arch Linux environment using `NO_STRIP=true` to avoid the known linuxdeploy `.relr.dyn` stripping incompatibility:
@@ -81,7 +81,7 @@ An isolated AppImage launch created its Tauri per-user data directory and `libra
 Building packages does not install or overwrite the application system-wide. To install a generated `.deb` package later, run your package manager explicitly:
 
 ```bash
-sudo dpkg -i "My Music Player_0.1.0_amd64.deb"
+sudo dpkg -i "Music Player_0.1.1_amd64.deb"
 ```
 
 The package installs `/usr/bin/my-music-player`, a desktop entry, and icons under `/usr/share/`. To build only the release executable without packaging:

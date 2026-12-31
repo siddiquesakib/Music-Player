@@ -27,7 +27,7 @@ pub fn run() {
             // failures propagate instead of leaving a silent zombie engine.
             let engine = AudioEngine::new(app.handle().clone()).map_err(|err| {
                 std::io::Error::other(format!(
-                    "My Music Player could not start the audio engine: {}",
+                    "Music Player could not start the audio engine: {}",
                     err.message
                 ))
             })?;
@@ -36,7 +36,7 @@ pub fn run() {
             // Open the persistent SQLite music library in the app data dir.
             let library = Library::new(app.handle()).map_err(|err| {
                 std::io::Error::other(format!(
-                    "My Music Player could not open the music library: {err}"
+                    "Music Player could not open the music library: {err}"
                 ))
             })?;
             app.manage(library);

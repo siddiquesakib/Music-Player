@@ -296,8 +296,8 @@ test("frontend exposes Phase 8 desktop workflows without replacing existing syst
 
 test("Tauri release metadata keeps the existing app identifier and local asset paths", () => {
   const config = JSON.parse(read("src-tauri/tauri.conf.json"));
-  assert.equal(config.productName, "My Music Player");
-  assert.equal(config.version, "0.1.0");
+  assert.equal(config.productName, "Music Player");
+  assert.equal(config.version, "0.1.1");
   assert.equal(config.identifier, "com.ts.my-music-player");
   assert.equal(config.build.frontendDist, "../dist");
   assert.equal(config.build.devUrl, "http://localhost:1420");

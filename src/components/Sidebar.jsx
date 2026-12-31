@@ -28,7 +28,7 @@ function Sidebar({
           height="22"
           aria-hidden="true"
         />
-        <span className="sidebar-brand-name">My Music Player</span>
+        <span className="sidebar-brand-name">Music Player</span>
       </div>
       <nav className="sidebar-nav" aria-label="Library navigation">
         {NAV_ITEMS.map((item) => {

@@ -40,10 +40,10 @@ test("release baseline versions and identifiers stay consistent", () => {
   const pkg = JSON.parse(read("package.json"));
   const cargo = read("src-tauri/Cargo.toml");
   const config = JSON.parse(read("src-tauri/tauri.conf.json"));
-  assert.equal(pkg.version, "0.1.0");
-  assert.match(cargo, /^version = "0\.1\.0"$/m);
-  assert.equal(config.version, "0.1.0");
-  assert.equal(config.productName, "My Music Player");
+  assert.equal(pkg.version, "0.1.1");
+  assert.match(cargo, /^version = "0\.1\.1"$/m);
+  assert.equal(config.version, "0.1.1");
+  assert.equal(config.productName, "Music Player");
   assert.equal(config.identifier, "com.ts.my-music-player");
   assert.equal(config.build.frontendDist, "../dist");
   assert.equal(config.build.devUrl, "http://localhost:1420");

@@ -62,13 +62,13 @@ test("application identity, metadata, and favicon are consistent", () => {
   const readme = read("README.md");
 
   assert.equal(pkg.name, "my-music-player");
-  assert.equal(pkg.version, "0.1.0");
+  assert.equal(pkg.version, "0.1.1");
   assert.match(cargo, /^name = "my-music-player"$/m);
-  assert.match(cargo, /^version = "0\.1\.0"$/m);
-  assert.equal(config.productName, "My Music Player");
-  assert.equal(config.version, "0.1.0");
+  assert.match(cargo, /^version = "0\.1\.1"$/m);
+  assert.equal(config.productName, "Music Player");
+  assert.equal(config.version, "0.1.1");
   assert.equal(config.identifier, "com.ts.my-music-player");
-  assert.equal(config.app.windows[0].title, "My Music Player");
+  assert.equal(config.app.windows[0].title, "Music Player");
   assert.match(config.bundle.targets.join(","), /deb/);
   assert.match(config.bundle.targets.join(","), /appimage/);
   for (const icon of [
@@ -88,8 +88,8 @@ test("application identity, metadata, and favicon are consistent", () => {
   }
   assert.match(html, /href="\/app-icon\.png"/);
   assert.doesNotMatch(html, /vite\.svg/);
-  assert.match(html, /<title>My Music Player<\/title>/);
-  assert.match(readme, /^# My Music Player$/m);
+  assert.match(html, /<title>Music Player<\/title>/);
+  assert.match(readme, /^# Music Player$/m);
 });
 
 test("UI integrates app logo in Sidebar and About tab without altering core architecture", () => {

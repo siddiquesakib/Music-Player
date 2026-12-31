@@ -22,8 +22,8 @@ const TABS = [
   { key: "about", label: "About" },
 ];
 
-const FALLBACK_APP_NAME = "My Music Player";
-const FALLBACK_APP_VERSION = "0.1.0";
+const FALLBACK_APP_NAME = "Music Player";
+const FALLBACK_APP_VERSION = "0.1.1";
 const APP_IDENTIFIER = "com.ts.my-music-player";
 
 function errorMessage(err) {
@@ -817,7 +817,7 @@ export default function SettingsPanel({
           )}
 
           {tab === "about" && (
-            <section className="settings-section" aria-label="About My Music Player">
+            <section className="settings-section" aria-label="About Music Player">
               <div className="settings-about-header">
                 <img
                   className="settings-about-icon"

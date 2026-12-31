@@ -165,7 +165,7 @@ fn validate_manifest(
     entries_offset: u64,
 ) -> Result<(), String> {
     if manifest.format != BACKUP_FORMAT_NAME {
-        return Err("file is not a My Music Player backup".to_string());
+        return Err("file is not a Music Player backup".to_string());
     }
     if manifest.version != BACKUP_FORMAT_VERSION {
         return Err(format!(
@@ -384,7 +384,7 @@ fn read_manifest_from(file: &mut File) -> Result<(BackupManifest, u64, u64), Str
     file.read_exact(&mut magic)
         .map_err(|_| "backup file is too short or incomplete".to_string())?;
     if &magic != BACKUP_MAGIC {
-        return Err("file is not a My Music Player backup".to_string());
+        return Err("file is not a Music Player backup".to_string());
     }
     let mut version_bytes = [0u8; 4];
     file.read_exact(&mut version_bytes)
@@ -747,7 +747,7 @@ mod tests {
             0,
         )
         .unwrap_err();
-        assert!(error.contains("not a My Music Player backup"));
+        assert!(error.contains("not a Music Player backup"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -883,7 +883,7 @@ mod tests {
         fs::write(&bad_magic, b"BADMAGIC!rest").unwrap();
         assert!(inspect_backup(&bad_magic)
             .unwrap_err()
-            .contains("not a My Music Player backup"));
+            .contains("not a Music Player backup"));
 
         let short_file = dir.join("short.mmpbackup");
         fs::write(&short_file, b"MMP").unwrap();

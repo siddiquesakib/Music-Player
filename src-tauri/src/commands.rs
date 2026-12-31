@@ -629,7 +629,7 @@ pub async fn create_app_backup(app: AppHandle) -> Result<Option<BackupReport>, S
             .dialog()
             .file()
             .set_title("Save application backup")
-            .add_filter("My Music Player backup", &["mmpbackup"])
+            .add_filter("Music Player backup", &["mmpbackup"])
             .set_file_name(&default_backup_file_name())
             .blocking_save_file()
             .and_then(|file| file.into_path().ok())
@@ -653,7 +653,7 @@ pub async fn pick_app_backup(app: AppHandle) -> Result<Option<BackupInfo>, Strin
             .dialog()
             .file()
             .set_title("Choose application backup to restore")
-            .add_filter("My Music Player backup", &["mmpbackup"])
+            .add_filter("Music Player backup", &["mmpbackup"])
             .blocking_pick_file()
             .and_then(|file| file.into_path().ok())
         else {
