@@ -14,6 +14,8 @@ if [ ! -d "$appdir/usr/lib" ]; then
   exit 1
 fi
 
+appdir=$(realpath "$appdir")
+
 for library in libwayland-client libwayland-cursor libwayland-egl libwayland-server; do
   find "$appdir/usr/lib" \( -type f -o -type l \) -name "${library}.so*" -delete
 done
@@ -41,6 +43,8 @@ if [ -z "$plugin" ] || [ ! -f "$plugin" ]; then
   echo "linuxdeploy-plugin-appimage.AppImage was not found in the Tauri cache; set LINUXDEPLOY_PLUGIN_APPIMAGE" >&2
   exit 1
 fi
+
+plugin=$(realpath "$plugin")
 
 chmod -R a+rX "$appdir"
 
