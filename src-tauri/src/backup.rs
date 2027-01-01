@@ -9,7 +9,11 @@ use sha2::{Digest, Sha256};
 use crate::library::Library;
 
 const BACKUP_MAGIC: &[u8; 9] = b"MMPBACKUP";
-const BACKUP_FORMAT_NAME: &str = "my-music-player-backup";
+const BACKUP_FORMAT_NAME: &str = "music-player-backup";
+// Isolated backward-compatibility constant: backups created by earlier
+// releases carry this format name in their manifest. New backups always use
+// BACKUP_FORMAT_NAME; older valid backups remain restorable.
+const LEGACY_BACKUP_FORMAT_NAME: &str = "my-music-player-backup";
 const BACKUP_FORMAT_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BACKUP_ENTRIES: usize = 100_000;
@@ -159,12 +163,16 @@ fn collect_artwork_entries(
     Ok(entries)
 }
 
+fn is_supported_backup_format(format: &str) -> bool {
+    format == BACKUP_FORMAT_NAME || format == LEGACY_BACKUP_FORMAT_NAME
+}
+
 fn validate_manifest(
     manifest: &BackupManifest,
     file_len: u64,
     entries_offset: u64,
 ) -> Result<(), String> {
-    if manifest.format != BACKUP_FORMAT_NAME {
+    if !is_supported_backup_format(&manifest.format) {
         return Err("file is not a Music Player backup".to_string());
     }
     if manifest.version != BACKUP_FORMAT_VERSION {
@@ -237,6 +245,22 @@ fn write_backup_archive(
     artwork_dir: &Path,
     app_version: &str,
 ) -> Result<BackupReport, String> {
+    write_backup_archive_with_format(
+        destination,
+        database_source,
+        artwork_dir,
+        app_version,
+        BACKUP_FORMAT_NAME,
+    )
+}
+
+fn write_backup_archive_with_format(
+    destination: &Path,
+    database_source: &Path,
+    artwork_dir: &Path,
+    app_version: &str,
+    format_name: &str,
+) -> Result<BackupReport, String> {
     let (database_size, database_hash) = sha256_file(database_source)?;
     if database_size == 0 {
         return Err("cannot create a backup from an empty database".to_string());
@@ -266,7 +290,7 @@ fn write_backup_archive(
 
     let created_at_ms = now_ms();
     let manifest = BackupManifest {
-        format: BACKUP_FORMAT_NAME.to_string(),
+        format: format_name.to_string(),
         version: BACKUP_FORMAT_VERSION,
         created_at_ms,
         app_version: app_version.to_string(),
@@ -598,7 +622,7 @@ mod tests {
     fn temp_dir(name: &str) -> PathBuf {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "my-music-player-backup-{}-{name}-{id}",
+            "music-player-backup-{}-{name}-{id}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -749,6 +773,79 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("not a Music Player backup"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_backup_creation_and_legacy_backup_restoration_are_supported() {
+        let dir = temp_dir("format-compat");
+        let database = dir.join("source.sqlite3");
+        fs::write(&database, b"synthetic database snapshot").unwrap();
+        let artwork = dir.join("artwork");
+        fs::create_dir_all(&artwork).unwrap();
+        fs::write(artwork.join("a.png"), b"png-a").unwrap();
+
+        let new_dest = dir.join("new.mmpbackup");
+        let report = create_backup_for_test(&new_dest, &database, &artwork);
+        assert_eq!(report.format_version, BACKUP_FORMAT_VERSION);
+        let new_manifest = read_manifest_from(&mut File::open(&new_dest).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(new_manifest.format, BACKUP_FORMAT_NAME);
+        assert_eq!(inspect_backup(&new_dest).unwrap().artwork_count, 1);
+
+        let legacy_dest = dir.join("legacy.mmpbackup");
+        write_archive_with_entries(
+            &legacy_dest,
+            &[
+                (
+                    "database".to_string(),
+                    DATABASE_ENTRY_PATH.to_string(),
+                    b"synthetic database snapshot".to_vec(),
+                ),
+                (
+                    "artwork".to_string(),
+                    format!("{ARTWORK_PREFIX}a.png"),
+                    b"png-a".to_vec(),
+                ),
+            ],
+            BACKUP_FORMAT_VERSION,
+            LEGACY_BACKUP_FORMAT_NAME,
+            None,
+        )
+        .unwrap();
+        let legacy_manifest = read_manifest_from(&mut File::open(&legacy_dest).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(legacy_manifest.format, LEGACY_BACKUP_FORMAT_NAME);
+        assert_eq!(inspect_backup(&legacy_dest).unwrap().database_bytes, 27);
+        let staged = dir.join("staged-legacy");
+        let (db_bytes, artwork_count) = extract_backup(&legacy_dest, &staged).unwrap();
+        assert_eq!(db_bytes, 27);
+        assert_eq!(artwork_count, 1);
+        assert_eq!(
+            fs::read(staged.join("library.sqlite3")).unwrap(),
+            b"synthetic database snapshot"
+        );
+        assert_eq!(
+            fs::read(staged.join("artwork").join("a.png")).unwrap(),
+            b"png-a"
+        );
+
+        let unknown = dir.join("unknown.mmpbackup");
+        write_archive_with_entries(
+            &unknown,
+            &[(
+                "database".to_string(),
+                DATABASE_ENTRY_PATH.to_string(),
+                b"db".to_vec(),
+            )],
+            BACKUP_FORMAT_VERSION,
+            "unrelated-app-backup",
+            None,
+        )
+        .unwrap();
+        assert!(inspect_backup(&unknown).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1116,6 +1213,70 @@ mod tests {
             leftovers.is_empty(),
             "staging directories left behind: {leftovers:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_format_backup_restores_with_safety_backup_and_new_backups_use_new_format() {
+        let dir = temp_dir("legacy-format-restore");
+        let source_dir = dir.join("source-data");
+        let source = Library::open(source_dir.join("library.sqlite3")).unwrap();
+        let legacy_music = dir.join("legacy-music");
+        fs::create_dir_all(&legacy_music).unwrap();
+        source.add_folder(legacy_music.to_str().unwrap()).unwrap();
+        source.create_playlist("Legacy Playlist").unwrap();
+        source.save_volume(70).unwrap();
+        fs::create_dir_all(source.artwork_dir()).unwrap();
+        fs::write(source.artwork_dir().join("legacy.png"), b"legacy-art").unwrap();
+
+        let snapshot = dir.join("legacy-snapshot.sqlite3");
+        source.create_database_snapshot(&snapshot).unwrap();
+        let legacy_archive = dir.join("legacy.mmpbackup");
+        write_backup_archive_with_format(
+            &legacy_archive,
+            &snapshot,
+            source.artwork_dir(),
+            "0.1.0",
+            LEGACY_BACKUP_FORMAT_NAME,
+        )
+        .unwrap();
+
+        let new_archive = dir.join("new.mmpbackup");
+        let report = create_backup(&source, &new_archive, "0.1.1").unwrap();
+        assert_eq!(report.format_version, BACKUP_FORMAT_VERSION);
+        let (new_manifest, _, _) =
+            read_manifest_from(&mut File::open(&new_archive).unwrap()).unwrap();
+        assert_eq!(new_manifest.format, BACKUP_FORMAT_NAME);
+
+        // Restore the legacy-format archive into a separate, live library.
+        let target = Library::open(dir.join("target-data/library.sqlite3")).unwrap();
+        let current_music = dir.join("current-music");
+        fs::create_dir_all(&current_music).unwrap();
+        target.add_folder(current_music.to_str().unwrap()).unwrap();
+        target.save_volume(30).unwrap();
+        let inspected = inspect_backup(&legacy_archive).unwrap();
+        assert_eq!(inspected.artwork_count, 1);
+
+        let restore = restore_backup(&target, &legacy_archive, "0.1.1").unwrap();
+        assert_eq!(restore.restored_file_name, "legacy.mmpbackup");
+        assert!(restore.safety_backup_file_name.starts_with("pre-restore-"));
+        assert!(Path::new(&restore.safety_backup_path).is_file());
+        assert_eq!(
+            target.get_folders().unwrap()[0].path,
+            legacy_music.to_string_lossy()
+        );
+        assert_eq!(target.get_playlists().unwrap()[0].name, "Legacy Playlist");
+        assert_eq!(target.get_saved_volume().unwrap(), Some(70));
+        assert_eq!(
+            fs::read(target.artwork_dir().join("legacy.png")).unwrap(),
+            b"legacy-art"
+        );
+        let safety_manifest =
+            read_manifest_from(&mut File::open(&restore.safety_backup_path).unwrap())
+                .unwrap()
+                .0;
+        assert_eq!(safety_manifest.format, BACKUP_FORMAT_NAME);
 
         let _ = fs::remove_dir_all(&dir);
     }

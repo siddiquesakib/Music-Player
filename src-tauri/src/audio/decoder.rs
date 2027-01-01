@@ -681,7 +681,7 @@ mod tests {
     fn temp_path(name: &str, extension: &str) -> PathBuf {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "my-music-player-test-{}-{}-{}.{}",
+            "music-player-test-{}-{}-{}.{}",
             std::process::id(),
             name,
             id,

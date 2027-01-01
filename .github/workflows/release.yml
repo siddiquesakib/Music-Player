@@ -43,6 +43,14 @@ jobs:
       - name: Build Linux .deb package
         run: npm run tauri build -- --bundles deb
 
+      - name: Normalize Debian desktop entry
+        run: |
+          set -euo pipefail
+          DEB=$(find src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | head -n 1)
+          test -n "$DEB"
+          test -s "$DEB"
+          scripts/prepare-deb.sh "$DEB"
+
       - name: Build Linux .AppImage package
         env:
           NO_STRIP: "true"
@@ -69,6 +77,20 @@ jobs:
           test -s "$APPIMAGE"
           dpkg-deb --info "$DEB"
           dpkg-deb --contents "$DEB" | sed -n '1,40p'
+          test "$(dpkg-deb -f "$DEB" Package)" = "music-player"
+          dpkg-deb -f "$DEB" Conflicts | grep -F 'my-music-player' >/dev/null
+          dpkg-deb -f "$DEB" Replaces | grep -F 'my-music-player' >/dev/null
+          dpkg-deb --contents "$DEB" | grep -F 'usr/bin/music-player' >/dev/null
+          dpkg-deb --contents "$DEB" | grep -F 'usr/share/applications/music-player.desktop' >/dev/null
+          if dpkg-deb --contents "$DEB" | grep -F 'usr/share/applications/Music Player.desktop' >/dev/null; then
+            echo "Unnormalized Debian desktop entry found" >&2
+            exit 1
+          fi
+          test -f "src-tauri/target/release/bundle/appimage/Music Player.AppDir/usr/share/applications/music-player.desktop"
+          test "$(readlink "src-tauri/target/release/bundle/appimage/Music Player.AppDir/music-player.desktop")" = "usr/share/applications/music-player.desktop"
+          test "$(readlink "src-tauri/target/release/bundle/appimage/Music Player.AppDir/.DirIcon")" = "music-player.png"
+          test "$(readlink -f "src-tauri/target/release/bundle/appimage/Music Player.AppDir/.DirIcon")" = "$(realpath "src-tauri/target/release/bundle/appimage/Music Player.AppDir/usr/share/icons/hicolor/512x512/apps/music-player.png")"
+          test -z "$(find "src-tauri/target/release/bundle/appimage/Music Player.AppDir/usr/lib" -maxdepth 1 \( -name 'libwayland-client.so*' -o -name 'libwayland-cursor.so*' -o -name 'libwayland-egl.so*' -o -name 'libwayland-server.so*' \) -print -quit)"
           file "$APPIMAGE"
           chmod +x "$APPIMAGE"
           rm -rf release-artifacts

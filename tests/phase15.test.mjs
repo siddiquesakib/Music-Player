@@ -61,13 +61,13 @@ test("application identity, metadata, and favicon are consistent", () => {
   const html = read("index.html");
   const readme = read("README.md");
 
-  assert.equal(pkg.name, "my-music-player");
+  assert.equal(pkg.name, "music-player");
   assert.equal(pkg.version, "0.1.1");
-  assert.match(cargo, /^name = "my-music-player"$/m);
+  assert.match(cargo, /^name = "music-player"$/m);
   assert.match(cargo, /^version = "0\.1\.1"$/m);
   assert.equal(config.productName, "Music Player");
   assert.equal(config.version, "0.1.1");
-  assert.equal(config.identifier, "com.ts.my-music-player");
+  assert.equal(config.identifier, "com.ts.music-player");
   assert.equal(config.app.windows[0].title, "Music Player");
   assert.match(config.bundle.targets.join(","), /deb/);
   assert.match(config.bundle.targets.join(","), /appimage/);
@@ -103,7 +103,7 @@ test("UI integrates app logo in Sidebar and About tab without altering core arch
   assert.match(settings, /\{ key: "about", label: "About" \}/);
   assert.match(settings, /getName/);
   assert.match(settings, /getVersion/);
-  assert.match(settings, /com\.ts\.my-music-player/);
+  assert.match(settings, /com\.ts\.music-player/);
   assert.match(css, /\.sidebar-brand-icon/);
   assert.match(css, /\.settings-about-icon/);
   assert.match(css, /\.settings-about-meta/);

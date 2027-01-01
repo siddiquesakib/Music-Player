@@ -8,6 +8,7 @@ fi
 
 appdir=$1
 output=$2
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 if [ ! -d "$appdir/usr/lib" ]; then
   echo "AppDir is missing usr/lib: $appdir" >&2
@@ -30,6 +31,8 @@ if [ -n "$remaining" ]; then
   echo "Bundled Wayland libraries remain in AppDir: $remaining" >&2
   exit 1
 fi
+
+"$script_dir/normalize-appimage-appdir.sh" "$appdir"
 
 plugin=${LINUXDEPLOY_PLUGIN_APPIMAGE:-}
 if [ -z "$plugin" ]; then

@@ -28,6 +28,12 @@ Development and release builds are validated on Linux (Arch Linux development en
 
 Runtime `.deb` dependency metadata includes `libasound2`, `libwebkit2gtk-4.1-0`, and `libgtk-3-0`.
 
+### Linux dialog runtime requirements
+
+Native file pickers use the XDG Desktop Portal `org.freedesktop.portal.FileChooser` API. A working XDG Desktop Portal FileChooser backend is required; no specific backend is hardcoded. Examples include KDE Plasma's `plasma-xdg-desktop-portal-kde` and, on Hyprland, `xdg-desktop-portal-hyprland` with a FileChooser backend such as `xdg-desktop-portal-gtk` or `xdg-desktop-portal-kde` selected through the portal configuration.
+
+The dialog plugin may use `zenity` as a fallback when portal calls fail. Install `zenity` where your desktop environment relies on that fallback.
+
 ## Development setup and run
 
 From the project root:
@@ -84,7 +90,7 @@ Building packages does not install or overwrite the application system-wide. To 
 sudo dpkg -i "Music Player_0.1.1_amd64.deb"
 ```
 
-The package installs `/usr/bin/my-music-player`, a desktop entry, and icons under `/usr/share/`. To build only the release executable without packaging:
+The package installs `/usr/bin/music-player`, `music-player.desktop` with `Name=Music Player`, `Exec=music-player`, `Icon=music-player`, and `StartupWMClass=music-player`, plus hicolor icons under `/usr/share/icons/hicolor/`. The release workflow normalizes both the `.deb` and AppImage desktop metadata with `scripts/prepare-deb.sh` and `scripts/prepare-appimage.sh`. The AppImage contains the same desktop entry and a high-resolution `.DirIcon`, but AppImages do not install desktop entries themselves; use Gear Lever, AppImageLauncher, appimaged, or a desktop entry with a valid `Icon=` pointing to an installed icon or absolute PNG path. To build only the release executable without packaging:
 
 ```bash
 npm run tauri build -- --no-bundle
@@ -92,7 +98,7 @@ npm run tauri build -- --no-bundle
 
 ### GitHub Actions release workflow
 
-`.github/workflows/release.yml` runs when a GitHub Release is published (and can also be started manually). It installs the Linux build dependencies, builds both the `.deb` and `.AppImage` packages with `NO_STRIP=true` for AppImage, verifies package presence/metadata/checksums, uploads workflow artifacts, and attaches both packages plus `SHA256SUMS-linux.txt` to the published GitHub Release. No release is published or pushed automatically by local development.
+`.github/workflows/release.yml` runs when a GitHub Release is published (and can also be started manually). It installs the Linux build dependencies, builds both the `.deb` and `.AppImage` packages with `NO_STRIP=true` for AppImage, normalizes Linux desktop metadata and icon links, verifies package presence/metadata/checksums, uploads workflow artifacts, and attaches both packages plus `SHA256SUMS-linux.txt` to the published GitHub Release. No release is published or pushed automatically by local development.
 
 ### Platform status
 
@@ -100,10 +106,10 @@ Windows and macOS release builds are not validated. Do not claim support for tho
 
 ## Application data location and storage overhead
 
-Application data is stored under Tauri's per-user app-data directory for identifier `com.ts.my-music-player`, resolved via `app.path().app_data_dir()`. On Linux this is typically:
+Application data is stored under Tauri's per-user app-data directory for identifier `com.ts.music-player`, resolved via `app.path().app_data_dir()`. On Linux this is typically:
 
 ```text
-~/.local/share/com.ts.my-music-player/
+~/.local/share/com.ts.music-player/
 ```
 
 The application creates the data and artwork directories on first launch. Contents include:
@@ -120,7 +126,9 @@ The application creates the data and artwork directories on first launch. Conten
 
 Storage is lightweight: original music files are never copied into the app-data directory. SQLite stores metadata only (roughly a few kilobytes per track), artwork files are deduplicated by content hash, and preserved offline track records remain small metadata rows. Backup archives exist only when requested or when a pre-restore safety backup is created.
 
-The identifier is kept unchanged across releases so existing application data remains compatible. Library scans and metadata reads open music files read-only; library management never deletes music files on disk.
+On first launch after upgrading from the earlier `com.ts.my-music-player` identity, Music Player performs a one-time, verified migration of existing user data into `~/.local/share/com.ts.music-player/`. The legacy directory is never deleted automatically, and existing data in the new directory is never overwritten; if both directories contain data, a `migration-conflict.txt` report is written with safe manual recovery instructions. Existing `.mmpbackup` archives created by the earlier application remain restorable. The Linux `music-player` Debian package declares `Conflicts` and `Replaces` on `my-music-player` so upgrading removes the old package without touching user data in `$HOME`.
+
+Library scans and metadata reads open music files read-only; library management never deletes music files on disk.
 
 ## Library scan diagnostics
 

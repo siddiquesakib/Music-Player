@@ -1444,7 +1444,7 @@ mod tests {
     #[test]
     fn extracts_flac_embedded_lyrics_case_insensitively_with_unicode() {
         let dir = std::env::temp_dir().join(format!(
-            "my-music-player-metadata-lyrics-{}",
+            "music-player-metadata-lyrics-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1527,7 +1527,7 @@ mod tests {
     #[test]
     fn extracts_wav_id3_uslt_and_sylt_lyrics_with_language() {
         let dir = std::env::temp_dir().join(format!(
-            "my-music-player-metadata-wav-lyrics-{}",
+            "music-player-metadata-wav-lyrics-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1613,7 +1613,7 @@ mod tests {
     #[test]
     fn raw_id3_parser_extracts_real_world_utf16_uslt_with_space_language_and_multiple_fields() {
         let dir = std::env::temp_dir().join(format!(
-            "my-music-player-wav-uslt-spaces-{}",
+            "music-player-wav-uslt-spaces-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1649,7 +1649,7 @@ mod tests {
     #[test]
     fn raw_id3_parser_merges_sylt_frames_and_reports_unsupported_timestamp_format() {
         let dir = std::env::temp_dir().join(format!(
-            "my-music-player-wav-sylt-multiple-{}",
+            "music-player-wav-sylt-multiple-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1704,7 +1704,7 @@ mod tests {
     #[test]
     fn extracts_flac_alternate_lyric_tag_variations() {
         let dir = std::env::temp_dir().join(format!(
-            "my-music-player-flac-alt-lyrics-{}",
+            "music-player-flac-alt-lyrics-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();

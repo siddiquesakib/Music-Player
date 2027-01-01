@@ -7,7 +7,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, Window};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::audio::{
@@ -173,11 +173,12 @@ pub async fn player_set_output_device(
 
 /// Open the native folder picker (multi-select). Returns the selected folder
 /// paths, or an empty list when the dialog is canceled.
-fn pick_music_folder_blocking(app: AppHandle) -> Result<Vec<String>, String> {
-    let selected = app
+fn pick_music_folder_blocking(window: Window) -> Result<Vec<String>, String> {
+    let selected = window
         .dialog()
         .file()
         .set_title("Select music folders")
+        .set_parent(&window)
         .blocking_pick_folders()
         .unwrap_or_default();
 
@@ -197,8 +198,8 @@ fn pick_music_folder_blocking(app: AppHandle) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-pub async fn pick_music_folder(app: AppHandle) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || pick_music_folder_blocking(app))
+pub async fn pick_music_folder(window: Window) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || pick_music_folder_blocking(window))
         .await
         .map_err(|err| format!("folder picker task failed: {err}"))?
 }
@@ -543,13 +544,14 @@ pub async fn save_lyrics_sync_offset(
 /// Read a user-selected local `.lrc`/`.txt` file (max 2 MiB). Only the text is
 /// returned; the original file is never modified or copied into the audio folder.
 #[tauri::command]
-pub async fn pick_lyrics_file(app: AppHandle) -> Result<Option<PickedLyricsFile>, String> {
+pub async fn pick_lyrics_file(window: Window) -> Result<Option<PickedLyricsFile>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let path = app
+        let path = window
             .dialog()
             .file()
             .set_title("Choose local lyrics file (.lrc or .txt)")
             .add_filter("Lyrics", &["lrc", "txt"])
+            .set_parent(&window)
             .blocking_pick_file()
             .and_then(|file| file.into_path().ok());
         let Some(path) = path else {
@@ -618,19 +620,20 @@ fn default_backup_file_name() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    format!("my-music-player-backup-{seconds}.mmpbackup")
+    format!("music-player-backup-{seconds}.mmpbackup")
 }
 
 #[tauri::command]
-pub async fn create_app_backup(app: AppHandle) -> Result<Option<BackupReport>, String> {
-    let library = app.state::<Library>().inner().clone();
+pub async fn create_app_backup(window: Window) -> Result<Option<BackupReport>, String> {
+    let library = window.state::<Library>().inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(mut path) = app
+        let Some(mut path) = window
             .dialog()
             .file()
             .set_title("Save application backup")
             .add_filter("Music Player backup", &["mmpbackup"])
             .set_file_name(&default_backup_file_name())
+            .set_parent(&window)
             .blocking_save_file()
             .and_then(|file| file.into_path().ok())
         else {
@@ -647,13 +650,14 @@ pub async fn create_app_backup(app: AppHandle) -> Result<Option<BackupReport>, S
 }
 
 #[tauri::command]
-pub async fn pick_app_backup(app: AppHandle) -> Result<Option<BackupInfo>, String> {
+pub async fn pick_app_backup(window: Window) -> Result<Option<BackupInfo>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(path) = app
+        let Some(path) = window
             .dialog()
             .file()
             .set_title("Choose application backup to restore")
             .add_filter("Music Player backup", &["mmpbackup"])
+            .set_parent(&window)
             .blocking_pick_file()
             .and_then(|file| file.into_path().ok())
         else {

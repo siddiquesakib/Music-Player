@@ -2255,8 +2255,7 @@ mod tests {
 
     #[test]
     fn positioned_play_seeks_decoder_before_prefill() {
-        let dir =
-            std::env::temp_dir().join(format!("my-music-player-play-at-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("music-player-play-at-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tone.wav");
         write_test_wav(&path, 800);

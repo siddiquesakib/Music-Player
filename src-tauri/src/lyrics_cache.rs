@@ -318,7 +318,7 @@ mod tests {
     fn temp_dir(name: &str) -> PathBuf {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "my-music-player-lyrics-cache-{}-{name}-{id}",
+            "music-player-lyrics-cache-{}-{name}-{id}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();

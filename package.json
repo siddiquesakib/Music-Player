@@ -1,5 +1,5 @@
 {
-  "name": "my-music-player",
+  "name": "music-player",
   "private": true,
   "version": "0.1.1",
   "type": "module",
@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test tests/queueUtils.test.mjs tests/playbackStateSync.test.mjs tests/playbackRecovery.test.mjs tests/queuePersistence.test.mjs tests/queueStateMachine.test.mjs tests/listenerRegistry.test.mjs tests/lyricsUtils.test.mjs tests/playbackSession.test.mjs tests/playbackUiUtils.test.mjs tests/phase5UiContract.test.mjs tests/phase6.test.mjs tests/phase7.test.mjs tests/phase8.test.mjs tests/phase9.test.mjs tests/phase10.test.mjs tests/phase11.test.mjs tests/phase12.test.mjs tests/phase13.test.mjs tests/phase14.test.mjs tests/phase15.test.mjs",
+    "test": "node --test tests/queueUtils.test.mjs tests/playbackStateSync.test.mjs tests/playbackRecovery.test.mjs tests/queuePersistence.test.mjs tests/queueStateMachine.test.mjs tests/listenerRegistry.test.mjs tests/lyricsUtils.test.mjs tests/playbackSession.test.mjs tests/playbackUiUtils.test.mjs tests/phase5UiContract.test.mjs tests/phase6.test.mjs tests/phase7.test.mjs tests/phase8.test.mjs tests/phase9.test.mjs tests/phase10.test.mjs tests/phase11.test.mjs tests/phase12.test.mjs tests/phase13.test.mjs tests/phase14.test.mjs tests/phase15.test.mjs tests/phase17.test.mjs tests/phase18.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

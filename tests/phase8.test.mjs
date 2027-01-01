@@ -211,7 +211,7 @@ test("backup implementation is versioned, validated, and creates a safety backup
   const backup = read("src-tauri/src/backup.rs");
   assert.match(backup, /BACKUP_MAGIC/);
   assert.match(backup, /BACKUP_FORMAT_VERSION/);
-  assert.match(backup, /"my-music-player-backup"/);
+  assert.match(backup, /"music-player-backup"/);
   assert.match(backup, /validate_manifest/);
   assert.match(backup, /sha256/);
   assert.match(backup, /partial-/);
@@ -298,7 +298,7 @@ test("Tauri release metadata keeps the existing app identifier and local asset p
   const config = JSON.parse(read("src-tauri/tauri.conf.json"));
   assert.equal(config.productName, "Music Player");
   assert.equal(config.version, "0.1.1");
-  assert.equal(config.identifier, "com.ts.my-music-player");
+  assert.equal(config.identifier, "com.ts.music-player");
   assert.equal(config.build.frontendDist, "../dist");
   assert.equal(config.build.devUrl, "http://localhost:1420");
   assert.ok(config.app.windows[0].title);

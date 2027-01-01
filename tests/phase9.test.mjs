@@ -44,7 +44,7 @@ test("release baseline versions and identifiers stay consistent", () => {
   assert.match(cargo, /^version = "0\.1\.1"$/m);
   assert.equal(config.version, "0.1.1");
   assert.equal(config.productName, "Music Player");
-  assert.equal(config.identifier, "com.ts.my-music-player");
+  assert.equal(config.identifier, "com.ts.music-player");
   assert.equal(config.build.frontendDist, "../dist");
   assert.equal(config.build.devUrl, "http://localhost:1420");
   assert.equal(config.bundle.active, true);
@@ -353,7 +353,7 @@ test("README documents release, installation, data safety, and limitations", () 
     "npm run tauri build",
     "src-tauri/target/release/bundle/deb",
     "sudo dpkg -i",
-    "com.ts.my-music-player",
+    "com.ts.music-player",
     "Backup and restore",
     "No online lyrics",
     "not claimed to be bit-perfect",

@@ -6,6 +6,7 @@ mod library;
 mod lyrics;
 mod lyrics_cache;
 mod metadata;
+mod migration;
 
 use tauri::Manager;
 
@@ -22,6 +23,23 @@ pub fn run() {
             artwork::serve_artwork(ctx.app_handle(), &request)
         })
         .setup(|app| {
+            // One-time migration of existing user data from the legacy
+            // identifier before opening the library or serving artwork.
+            let data_dir = app.path().app_data_dir().map_err(|err| {
+                std::io::Error::other(format!("cannot resolve app data directory: {err}"))
+            })?;
+            let migration = migration::prepare_app_data(&data_dir).map_err(|err| {
+                std::io::Error::other(format!("Music Player data migration failed: {err}"))
+            })?;
+            if let Some(diagnostic) = &migration.diagnostic {
+                eprintln!(
+                    "Music Player data migration ({:?}, legacy={}, data={}): {diagnostic}",
+                    migration.outcome,
+                    migration.legacy_dir.display(),
+                    migration.data_dir.display()
+                );
+            }
+
             // Start the dedicated audio engine thread and manage its handle so
             // the `player_*` commands can reach it through `State`. Spawn
             // failures propagate instead of leaving a silent zombie engine.

@@ -24,7 +24,7 @@ const TABS = [
 
 const FALLBACK_APP_NAME = "Music Player";
 const FALLBACK_APP_VERSION = "0.1.1";
-const APP_IDENTIFIER = "com.ts.my-music-player";
+const APP_IDENTIFIER = "com.ts.music-player";
 
 function errorMessage(err) {
   if (typeof err === "string") return err;
